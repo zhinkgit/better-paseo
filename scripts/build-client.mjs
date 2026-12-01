@@ -502,7 +502,15 @@ async function main() {
       console.log("build-client: not a Paseo staging directory, so the highlighter stays unbundled and node_modules stays");
     }
     // Last, once everything is written: this removes the script itself too.
-    for (const entry of remove) rmSync(path.join(ROOT, entry), { recursive: true, force: true });
+    if (remove.length > 0) await loadEsbuild(ROOT).stop();
+    for (const entry of remove) {
+      rmSync(path.join(ROOT, entry), {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 200,
+      });
+    }
     if (remove.length > 0) console.log(`build-client: removed ${remove.join(", ")}`);
   } else if (outIndex >= 0) {
     const out = path.resolve(args[outIndex + 1] ?? "");

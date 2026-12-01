@@ -32,4 +32,6 @@ export interface RenderContext {
   imagePaths?: readonly string[];
   /** Press on a path in the prose; absent: `PathText` falls back to its context. */
   onRevealPath?: (path: string) => void;
+  /** When true, local file paths and file:// links render as plain text or code instead of clickable links. */
+  disableLocalFileLinks?: boolean;
 }

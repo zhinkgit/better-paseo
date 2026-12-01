@@ -13,6 +13,7 @@ import { useLinkServices } from "../use-link-card";
 import { MdBlock } from "./render/md-block";
 import { buildStyles, variantMetrics, type MarkdownTextTone, type MarkdownVariant } from "./render/styles";
 import { TextZoomContext, useZoomedTokens } from "../../ui/text-zoom";
+import { useEnhancerPreferences } from "../../preferences";
 import { markdownTapProps, tableTapProps } from "./render/selection-taps";
 import { SelectionTranslationContext, bindSelectionScopeElement, selectionScopeDataSet } from "../../translation/selection";
 
@@ -165,6 +166,7 @@ export function MarkdownView({
   const plainProse = Platform.OS === "ios" && (streaming || renderText !== undefined);
   // Read once per reply and handed to its links: a link holds no hooks of its own.
   const links = useLinkServices(tokens);
+  const { disableLocalFileLinks } = useEnhancerPreferences();
   const context = useMemo<RenderContext>(
     () => ({
       styles,
@@ -179,8 +181,9 @@ export function MarkdownView({
       imagePaths,
       renderText,
       links,
+      disableLocalFileLinks,
     }),
-    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, onRevealPath, imagePaths, renderText, links],
+    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, onRevealPath, imagePaths, renderText, links, disableLocalFileLinks],
   );
 
   // A streamed chunk changes the tail and leaves every block before it as it

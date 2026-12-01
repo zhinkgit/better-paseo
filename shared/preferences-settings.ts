@@ -163,6 +163,8 @@ export const preferencesSchema = z.preprocess((raw) => migrateHoverDelay(migrate
   selectionActions: flag(true),
   assistantMarkdown: flag(true),
   liveUiReplies: flag(false),
+  passthroughAskQuestion: flag(true),
+  disableLocalFileLinks: flag(true),
   googleFavicons: flag(false),
   linkTitles: flag(true),
   markdownVariant: z.enum(MARKDOWN_VARIANTS_STORED).catch("document"),

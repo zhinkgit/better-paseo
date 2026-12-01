@@ -84,7 +84,7 @@ export default function contribute(client: PluginClientContext) {
   // Standard folds successful edits into the assistant reply's work card
   // while the plugin draws that reply (`standardFoldActive`).
   const removeToolTransformer = followPreference(
-    (preferences) => `${preferences.timelineLevel}|${standardFoldActive(preferences)}`,
+    (preferences) => `${preferences.timelineLevel}|${standardFoldActive(preferences)}|${preferences.passthroughAskQuestion}`,
     () => addChatTransformer({
     id: "omp-enhanced-tool-call",
     query: { itemType: "tool_call" },
@@ -198,9 +198,10 @@ export default function contribute(client: PluginClientContext) {
         // the reader trade the bubble for the host's image previews.
         if (!getEnhancerPreferences().enhancedUserBubble) return undefined;
         const images = extractPromptImages(item);
-        // Replacing the item drops whatever this renderer does not carry, so a
-        // message with an attachment it cannot show is left to the host.
-        if (images.hasUnrenderable) return undefined;
+        const rawImages = (item as { images?: unknown }).images;
+        const hasAnyImages = images.hasUnrenderable || images.uris.length > 0 || (Array.isArray(rawImages) && rawImages.length > 0);
+        // Leave any prompt carrying images to Paseo's native bubble so pasted or uploaded images always display intact.
+        if (hasAnyImages) return undefined;
         // Both message ids ride along so the renderer can mark the card with
         // the id the chat outline scrolls to (see `prompt-anchor.ts`).
         // Replacing the item leaves the outline nothing to find otherwise.

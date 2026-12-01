@@ -92,7 +92,7 @@ export function renderInline(
           return;
         }
         const path = citation.target === "name" ? null : codexPath(citation.attrs.path!);
-        if (path === null) { out.push(<ProseSpan key={key} style={chip}>{label}</ProseSpan>); return; }
+        if (path === null || context.disableLocalFileLinks) { out.push(<ProseSpan key={key} style={chip}>{label}</ProseSpan>); return; }
         out.push(<LocalLink key={key} path={path} context={context}><ProseSpan style={chip}>{label}</ProseSpan></LocalLink>);
         return;
       }
@@ -115,7 +115,7 @@ export function renderInline(
         out.push(context.renderText ? context.renderText(token.raw) : token.raw);
         return;
       case "codespan":
-        if (isPathLike(token.text)) {
+        if (!context.disableLocalFileLinks && isPathLike(token.text)) {
           if (context.renderText) {
             out.push(<LocalLink key={key} path={token.text} context={context}><ProseSpan style={codeStyle}>{context.renderText(token.text)}</ProseSpan></LocalLink>);
             return;
@@ -155,9 +155,15 @@ export function renderInline(
         const local = localPath(token.href);
         out.push(
           local !== null ? (
-            <LocalLink key={key} path={local} context={context}>
-              {children}
-            </LocalLink>
+            context.disableLocalFileLinks ? (
+              <ProseSpan key={key} selectable>
+                {children}
+              </ProseSpan>
+            ) : (
+              <LocalLink key={key} path={local} context={context}>
+                {children}
+              </LocalLink>
+            )
           ) : (
             renderLink(token.href, children, context, key)
           ),
@@ -177,6 +183,10 @@ export function renderInline(
         // this is one in a heading, a list item or a table cell.)
         const local = localPath(token.href);
         if (local !== null) {
+          if (context.disableLocalFileLinks) {
+            out.push(label);
+            return;
+          }
           out.push(
             <LocalLink key={key} path={local} context={context}>
               {label}

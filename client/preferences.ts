@@ -156,6 +156,10 @@ export interface EnhancerPreferences {
   assistantMarkdown: boolean;
   /** Leave replies containing UI fences to another renderer. */
   liveUiReplies: boolean;
+  /** Leave ask_question tool calls unclaimed for dedicated question plugins. */
+  passthroughAskQuestion: boolean;
+  /** Render local file paths and file:// links in replies as plain text/code instead of links. */
+  disableLocalFileLinks: boolean;
   /**
    * When a site's own favicon fails, ask Google's favicon service (through
    * the daemon) for it. Off by default: it sends every such link's domain to
@@ -253,6 +257,8 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   selectionActions: true,
   assistantMarkdown: true,
   liveUiReplies: false,
+  passthroughAskQuestion: true,
+  disableLocalFileLinks: true,
   googleFavicons: false,
   linkTitles: true,
   markdownVariant: "document",

@@ -164,6 +164,12 @@ const en = {
   markdownTitle: "Plugin markdown for replies",
   liveUiTitle: "Let genui render interactive replies",
   liveUiDescription: "Replies with ui or app code blocks are handed to genui or another renderer. Without one, Paseo shows ordinary Markdown without the plugin reply footer.",
+  passthroughAskQuestionTitle: "Pass through ask_question to other plugins",
+  passthroughAskQuestionDescription:
+    "Leave ask_question tool calls unclaimed so dedicated plugins (such as paseo-agy-ask-question) can render interactive question forms.",
+  disableLocalFileLinksTitle: "Disable clickable file-path links",
+  disableLocalFileLinksDescription:
+    "Render file paths and file:// links in replies as plain text or inline code instead of clickable links.",
   markdownDescription:
     "Headings, lists and highlighted code blocks drawn by the plugin. Completed Mermaid blocks use Paseo's diagram renderer. Turn this off for host images or Paseo's file-path links.",
   markdownTips: [{ label: "Supported", text: "Headings, lists and highlighted code blocks drawn by the plugin; completed Mermaid blocks use Paseo’s diagram renderer." }, { label: "Limitations", text: "Turn this off for host images or Paseo’s file-path links." }],
@@ -440,6 +446,10 @@ const zh: SettingsStrings = {
   markdownTitle: "回复使用插件 Markdown",
   liveUiTitle: "交给 genui 渲染交互式回复",
   liveUiDescription: "包含 ui 或 app 代码块的回复会交给 genui 等渲染器。未安装这类插件时，Paseo 会显示普通 Markdown，且没有插件的回复信息栏。",
+  passthroughAskQuestionTitle: "透传 ask_question 给其他插件",
+  passthroughAskQuestionDescription: "不拦截 ask_question 工具调用，交给 paseo-agy-ask-question 等专用插件渲染交互式提问框。",
+  disableLocalFileLinksTitle: "不把文件路径渲染成可点击链接",
+  disableLocalFileLinksDescription: "回复中的文件路径和 file:// 链接按普通文本或行内代码显示，不再渲染为可点击链接。",
   markdownDescription: "由插件绘制标题、列表和语法高亮代码块；完整的 Mermaid 代码块由 Paseo 绘图。需要宿主图片或 Paseo 的文件路径链接时请关闭。",
   markdownTips: [{ label: "支持内容", text: "由插件绘制标题、列表和语法高亮代码块；完整的 Mermaid 代码块由 Paseo 绘图。" }, { label: "使用限制", text: "需要宿主图片或 Paseo 的文件路径链接时请关闭。" }],
   googleFaviconsTitle: "用 Google 补全网站图标",

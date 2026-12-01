@@ -101,9 +101,10 @@ export function transformToolCall({ item, phase }: {
  * reply's work card only while the plugin draws that reply (`standardFoldActive`).
  */
 export function transformToolCallAt(input: { item: ToolCallTimelineItem; phase: "streaming" | "complete" },
-  preferences: Pick<EnhancerPreferences, "chatEnabled" | "timelineLevel" | "assistantMarkdown">,
+  preferences: Pick<EnhancerPreferences, "chatEnabled" | "timelineLevel" | "assistantMarkdown"> & { passthroughAskQuestion?: boolean },
 ): PluginTimelineTransformResult | undefined {
   if (input.item.type !== "tool_call") return undefined;
+  if (preferences.passthroughAskQuestion !== false && input.item.name.toLowerCase() === "ask_question") return undefined;
   if (!showToolAtLevel(input.item, preferences.timelineLevel, standardFoldActive(preferences))) return { items: [] };
   return transformToolCall(input);
 }

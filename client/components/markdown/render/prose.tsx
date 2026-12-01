@@ -98,9 +98,9 @@ function IOSProse({ context, tokens, text, prefix, style, blockTokens, gap, ...r
   const source = useMemo<NativeProseSource>(() => {
     const policy: FaviconPolicy = (site) => faviconLoaded(site) ? siteFaviconUrl(site)
       : faviconFailed(site) ? faviconSource(site, lookup) : null;
-    return blockTokens ? nativeBlockSource(blockTokens, policy)
-      : text === undefined ? nativeProseSource(tokens ?? [], policy) : { markdown: escapeProse(text), links: [], hosts: [] };
-  }, [tokens, text, blockTokens, favicons, lookup]); // eslint-disable-line react-hooks/exhaustive-deps
+    return blockTokens ? nativeBlockSource(blockTokens, policy, context.disableLocalFileLinks)
+      : text === undefined ? nativeProseSource(tokens ?? [], policy, context.disableLocalFileLinks) : { markdown: escapeProse(text), links: [], hosts: [] };
+  }, [tokens, text, blockTokens, favicons, lookup, context.disableLocalFileLinks]); // eslint-disable-line react-hooks/exhaustive-deps
   // Again when a site's state changes: a failure that has expired asks once more.
   useEffect(() => {
     for (const site of sites) prefetchFavicon(site);

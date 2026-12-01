@@ -1205,6 +1205,34 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
           disabled={!preferences.assistantMarkdown}
         />
         <SettingRow
+          title={t.passthroughAskQuestionTitle}
+          description={t.passthroughAskQuestionDescription}
+          control={
+            <Toggle
+              value={preferences.passthroughAskQuestion}
+              onChange={(passthroughAskQuestion) => updateEnhancerPreferences({ passthroughAskQuestion })}
+              label={t.passthroughAskQuestionTitle}
+              look={look}
+            />
+          }
+          look={look}
+        />
+        <SettingRow
+          title={t.disableLocalFileLinksTitle}
+          description={t.disableLocalFileLinksDescription}
+          control={
+            <Toggle
+              value={preferences.disableLocalFileLinks}
+              onChange={(disableLocalFileLinks) => updateEnhancerPreferences({ disableLocalFileLinks })}
+              label={t.disableLocalFileLinksTitle}
+              look={look}
+              disabled={!preferences.assistantMarkdown}
+            />
+          }
+          look={look}
+          disabled={!preferences.assistantMarkdown}
+        />
+        <SettingRow
           title={t.googleFaviconsTitle}
           description={t.googleFaviconsDescription}
           control={

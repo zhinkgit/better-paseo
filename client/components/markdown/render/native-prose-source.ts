@@ -59,7 +59,7 @@ function code(text: string): string {
 }
 
 /** Re-emit parsed runs, preserving our literal HTML, breaks, image labels and path actions. */
-function proseWriter(favicon?: FaviconPolicy) {
+function proseWriter(favicon?: FaviconPolicy, disableLocalFileLinks = false) {
   const links: ProseLink[] = [];
   const hosts: string[] = [];
   const seenHosts = new Set<string>();
@@ -91,13 +91,14 @@ function proseWriter(favicon?: FaviconPolicy) {
       case "escape": return escapeProse(token.text);
       case "br": return "\n";
       case "html": return escapeProse(token.raw);
-      case "codespan": return isPathLike(token.text)
+      case "codespan": return !disableLocalFileLinks && isPathLike(token.text)
         ? link(code(token.text), "path", token.text) : code(token.text);
       case "strong": return bold ? walk(token.tokens, true) : `**${walk(token.tokens, true)}**`;
       case "em": return `_${walk(token.tokens, bold)}_`;
       case "del": return `~~${walk(token.tokens, bold)}~~`;
       case "link": {
         const path = localPath(token.href);
+        if (path !== null && disableLocalFileLinks) return walk(token.tokens, bold);
         const label = bold ? walk(token.tokens, true) : `**${walk(token.tokens, true)}**`;
         if (path !== null) return link(label, "file", path);
         return lead(token.href) + link(label, "url", token.href);
@@ -106,6 +107,7 @@ function proseWriter(favicon?: FaviconPolicy) {
         const label = escapeProse(token.text || token.href);
         if (token.href === INCOMPLETE_IMAGE_PLACEHOLDER) return label;
         const path = localPath(token.href);
+        if (path !== null && disableLocalFileLinks) return label;
         return link(bold ? label : `**${label}**`, path === null ? "url" : "file", path ?? token.href);
       }
       default: return escapeProse((token as Tokens.Generic).raw ?? "");
@@ -114,8 +116,8 @@ function proseWriter(favicon?: FaviconPolicy) {
   return { inline: walk, links, hosts };
 }
 
-export function nativeProseSource(tokens: readonly Token[], favicon?: FaviconPolicy): NativeProseSource {
-  const writer = proseWriter(favicon);
+export function nativeProseSource(tokens: readonly Token[], favicon?: FaviconPolicy, disableLocalFileLinks = false): NativeProseSource {
+  const writer = proseWriter(favicon, disableLocalFileLinks);
   return { markdown: writer.inline(tokens), links: writer.links, hosts: writer.hosts };
 }
 
@@ -139,8 +141,8 @@ export function nativeList(token: Token): boolean {
     item.tokens.every((child) => child.type === "space" || nativeParagraphs([child])));
 }
 
-export function nativeBlockSource(tokens: readonly Token[], favicon?: FaviconPolicy): NativeProseSource {
-  const writer = proseWriter(favicon);
+export function nativeBlockSource(tokens: readonly Token[], favicon?: FaviconPolicy, disableLocalFileLinks = false): NativeProseSource {
+  const writer = proseWriter(favicon, disableLocalFileLinks);
   const blocks = (runs: readonly Token[]): string => runs.map((token): string => {
     if (token.type === "space") return "";
     if (token.type === "list") return (token as Tokens.List).items.map((item, index) => {
