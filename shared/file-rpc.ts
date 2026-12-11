@@ -33,12 +33,18 @@ export const installedEditorsRpc = defineRpc({
   }),
 });
 
+export function isHtmlPath(path: string): boolean {
+  return /\.html?$/i.test(path);
+}
+
 export const revealPathRpc = defineRpc({
   // The host accepts lower-case, dotted RPC names only.
   name: "file.reveal",
   input: z.object({
     cwd: z.string(),
     path: z.string(),
+    browser: z.literal(true).optional(),
+    reveal: z.literal(true).optional(),
     expectedApp: z.enum(FILE_OPEN_APPS).optional(),
   }),
   output: z.object({
@@ -47,5 +53,7 @@ export const revealPathRpc = defineRpc({
     errorKind: z.enum(FILE_OPEN_ERROR_KINDS).optional(),
     errorCode: z.literal("system_opener_unavailable").optional(),
     errorApp: z.enum(FILE_OPEN_APPS).optional(),
+    /** The resolved absolute path, sent with `system_opener_unavailable` so the client can copy it. */
+    path: z.string().optional(),
   }),
 });

@@ -160,9 +160,11 @@ const en = {
   sectionMessages: "Messages",
   bubbleTitle: "Enhanced prompt bubble",
   bubbleDescription:
-    "Show token usage and a Copy button. Supported pasted images are displayed; other attachments stay with Paseo.",
+    "Show token usage and a Copy button. Paseo 0.14.0 to 0.19.1 do not pass a prompt's images or attachments to this bubble, and it has no rewind menu. Turn it off if you need them.",
   markdownTitle: "Plugin markdown for replies",
   liveUiTitle: "Let genui render interactive replies",
+  passThroughToolsTitle: "Tools left to other plugins",
+  passThroughToolsDescription: "Enter tool names or MCP server names, separated by commas. Paseo or another plugin renders these calls.",
   liveUiDescription: "Replies with ui or app code blocks are handed to genui or another renderer. Without one, Paseo shows ordinary Markdown without the plugin reply footer.",
   passthroughAskQuestionTitle: "Pass through ask_question to other plugins",
   passthroughAskQuestionDescription:
@@ -185,6 +187,11 @@ const en = {
   markdownDocument: "Document",
   markdownCompact: "Compact",
   markdownTerminal: "Terminal",
+  replyFooterTitle: "Reply footer",
+  replyFooterDescription: "Copy, model, time, duration and Translate under each completed turn's final reply. Paseo 0.17.5 and later draw their own footer below it, so you can turn this off.",
+  tableTextTitle: "Select text in table cells",
+  tableTextDescription:
+    "On a phone, a long press in a cell selects its text like a paragraph. Selecting whole cells with a hold or a double tap is off then.",
   selectionTitle: "Selection toolbar",
   selectionDescription:
     "Selecting text in a card shows Copy and Add to chat. Add to chat inserts the selection into the composer and starts a new line. Code selections are inserted as code blocks.",
@@ -442,9 +449,11 @@ const zh: SettingsStrings = {
 
   sectionMessages: "消息",
   bubbleTitle: "增强提问气泡",
-  bubbleDescription: "显示 token 用量和复制按钮；支持的粘贴图片一并显示，其他附件交给 Paseo。",
+  bubbleDescription: "显示 token 用量和复制按钮。Paseo 0.14.0 至 0.19.1 不会把提问里的图片和附件交给这个气泡，气泡上也没有回退菜单；需要时请关闭。",
   markdownTitle: "回复使用插件 Markdown",
   liveUiTitle: "交给 genui 渲染交互式回复",
+  passThroughToolsTitle: "交给其他插件的工具",
+  passThroughToolsDescription: "输入工具名或 MCP 服务名，用逗号分隔。匹配的调用由 Paseo 或其他插件显示。",
   liveUiDescription: "包含 ui 或 app 代码块的回复会交给 genui 等渲染器。未安装这类插件时，Paseo 会显示普通 Markdown，且没有插件的回复信息栏。",
   passthroughAskQuestionTitle: "透传 ask_question 给其他插件",
   passthroughAskQuestionDescription: "不拦截 ask_question 工具调用，交给 paseo-agy-ask-question 等专用插件渲染交互式提问框。",
@@ -461,6 +470,10 @@ const zh: SettingsStrings = {
   markdownDocument: "文档",
   markdownCompact: "紧凑",
   markdownTerminal: "终端",
+  replyFooterTitle: "回复信息栏",
+  replyFooterDescription: "在每轮最终回复下显示复制、模型、时间、耗时和翻译。Paseo 0.17.5 及以上版本会在下方显示自己的信息栏，可以关闭此项。",
+  tableTextTitle: "选择表格单元格中的文字",
+  tableTextDescription: "在手机上长按单元格可像段落一样选择文字。此时长按或双击选择整个单元格的功能将关闭。",
   selectionTitle: "选中文字工具栏",
   selectionDescription: "在卡片里选中文字后显示“复制”和“添加到对话”。添加到对话会把选中内容放进输入框并自动换行，选自代码时放成代码块。",
 

@@ -1,12 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import ts from "typescript";
 import { build } from "esbuild";
 import { TASKS_CHUNK } from "../../server/tasks-chunk";
-import { buildEngine as sourceEngine } from "../../server/highlight-dependencies";
+import { createRequire } from "node:module";
+import { createHighlightService } from "../../server/highlight-service";
+import { HIGHLIGHT_WORKER } from "../../server/highlight-worker-source";
+import type { HighlightResponse, HighlightRequest } from "../../server/highlight-service";
 import type { ClientBuild } from "../../scripts/build-client.mjs";
 
 // The install-time build (`scripts/build-client.mjs`): the bundle without the
@@ -44,12 +47,40 @@ const SAMPLES: Record<string, string> = {
   powershell: "Get-ChildItem | Where-Object { $_.Length -gt 1 }",
 };
 
+/** Evaluates a compiled server as Paseo does and returns its `highlight.tokens` handler. */
+function installedHighlight(code: string): (input: HighlightRequest) => Promise<HighlightResponse> {
+  // Registration reads the update-check cache from PASEO_HOME and, when one is
+  // there, dials that home's daemon: register in an empty home instead.
+  const saved = process.env.PASEO_HOME;
+  const home = mkdtempSync(path.join(tmpdir(), "bp-installed-highlight-"));
+  process.env.PASEO_HOME = home;
+  try {
+    return registerHighlight(code);
+  } finally {
+    if (saved === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = saved;
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+function registerHighlight(code: string): (input: HighlightRequest) => Promise<HighlightResponse> {
+  const module = { exports: {} as { default?: (server: unknown) => void } };
+  new Function("require", "module", "exports", code)(createRequire(path.join(root, "package.json")), module, module.exports);
+  const handlers = new Map<string, unknown>();
+  module.exports.default!({
+    registerSettings: () => ({ read: async () => ({ status: "invalid", revision: "test", error: "test" }), subscribe: () => () => {} }),
+    on: () => () => {}, before: () => () => {},
+    handle: (contract: { name: string }, fn: unknown) => handlers.set(contract.name, fn),
+  });
+  return handlers.get("highlight.tokens") as (input: HighlightRequest) => Promise<HighlightResponse>;
+}
+
 describe("install build", () => {
   it("bundles the server highlighter in staging: no package left to resolve, the same grammars and tokens, every license", async () => {
     const { installOutputs, coveredFiles } = await import("../../scripts/build-client.mjs");
     const install = await installOutputs(root, { staging: true, built: await clientBuild() });
     expect(install.remove).toContain("node_modules");
-    expect([...install.files.keys()].sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "index.client.ts", "server/highlight-dependencies.ts", "server/tasks-chunk.ts"]);
+    expect([...install.files.keys()].sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "index.client.ts", "server/highlight-dependencies.ts", "server/highlight-worker-source.ts", "server/tasks-chunk.ts"]);
     const highlight = install.highlight!;
     // The client bundle's packages come from the real build inputs, not a list kept here.
     for (const name of ["@shikijs/core@", "@shikijs/langs@", "@shikijs/themes@", "remend@", "tm-grammars@", "tm-themes@"]) {
@@ -58,31 +89,32 @@ describe("install build", () => {
     const covered = coveredFiles(highlight.notices);
     for (const name of [...highlight.assets.grammars, ...highlight.assets.themes]) expect(covered.has(`${name}.json`)).toBe(true);
     expect(highlight.assets.themes).toEqual(["github-dark-default", "github-light-default"]);
+    expect(Object.keys(SAMPLES).sort()).toEqual([...highlight.assets.grammars].sort());
 
-    // Paseo compiles the server with the generated file in place and no node_modules.
+    // Paseo compiles the server with the generated files in place and no node_modules.
+    const generated = (file: string) => install.files.get(file)!;
     const result = await build({
       absWorkingDir: root, entryPoints: ["index.server.ts"], bundle: true,
       platform: "node", format: "cjs", write: false, metafile: true,
       external: ["@getpaseo/plugin", "@getpaseo/plugin/*", "zod"],
       plugins: [{ name: "installed-highlight", setup(b) {
-        b.onLoad({ filter: /highlight-dependencies\.ts$/ }, () => ({ contents: highlight.code, loader: "js" }));
+        b.onLoad({ filter: /highlight-dependencies\.ts$/ }, () => ({ contents: generated("server/highlight-dependencies.ts"), loader: "ts" }));
+        b.onLoad({ filter: /highlight-worker-source\.ts$/ }, () => ({ contents: generated("server/highlight-worker-source.ts"), loader: "ts" }));
       } }],
     });
     expect(Object.keys(result.metafile.inputs).filter((input) => input.includes("node_modules/"))).toEqual([]);
+    // Shiki is in the worker only; the server compiles the stub in its place.
+    expect(result.outputFiles[0]!.text).toContain("this install highlights in its worker");
 
-    const { buildEngine } = await import(/* @vite-ignore */ `data:text/javascript;base64,${Buffer.from(highlight.code).toString("base64")}`);
-    const [bundled, source] = await Promise.all([buildEngine(), sourceEngine()]);
-    expect([...bundled.loaded].sort()).toEqual([...source.loaded].sort());
-    expect(Object.keys(SAMPLES).sort()).toEqual([...highlight.assets.grammars].sort());
-    // No time limit: a cold first line can run out of it and stop early, on either engine.
-    const tokens = (engine: typeof source, code: string, lang: string, theme: string) =>
-      engine.highlighter.codeToTokens(code, { lang, theme, tokenizeTimeLimit: 0 }).tokens
-        .map((line) => line.map((token) => [token.content, token.color, token.fontStyle]));
+    // The installed server answers from its worker exactly as a checkout answers in-process.
+    const installed = installedHighlight(result.outputFiles[0]!.text);
+    const source = createHighlightService({ workerSource: null });
     for (const [lang, code] of Object.entries(SAMPLES)) {
-      for (const theme of highlight.assets.themes) {
-        const expected = tokens(source, code, lang, theme);
-        expect(expected.flat().some(([, color]) => color)).toBe(true);
-        expect(tokens(bundled, code, lang, theme), `${lang} ${theme}`).toEqual(expected);
+      for (const dark of [true, false]) {
+        const expected = await source.highlight({ code, language: lang, dark });
+        expect(expected.language).toBe(lang);
+        expect(expected.lines.flat().some((token) => token.color)).toBe(true);
+        expect(await installed({ code, language: lang, dark }), `${lang} ${dark ? "dark" : "light"}`).toEqual(expected);
       }
     }
   }, 120_000);
@@ -130,6 +162,7 @@ describe("install build", () => {
   it("leaves no build in the checkout: index.client.ts would shadow the source, and the server chunk stays null", () => {
     expect(existsSync(path.join(root, "index.client.ts"))).toBe(false);
     expect(TASKS_CHUNK).toBeNull();
+    expect(HIGHLIGHT_WORKER).toBeNull();
   });
 
   it("refuses to write an entry into a checkout", () => {
@@ -143,6 +176,97 @@ describe("install build", () => {
     const manifest = JSON.parse(readFileSync(path.join(root, "paseo-plugin.json"), "utf8")) as { build: string[][] };
     expect(manifest.build.at(-1)).toEqual(["node", "scripts/build-client.mjs", "--install"]);
   });
+
+  it("stops esbuild before pruning staging and allows time for its executable to unlock", async () => {
+    const { INSTALL_PRUNE } = await import("../../scripts/build-client.mjs");
+    const temp = mkdtempSync(path.join(tmpdir(), "bp-install-"));
+    try {
+      const checkout = path.join(realpathSync(temp), "plugins/.staging/0f8fad5b-d9cb-469f-a165-70867728950e/checkout");
+      mkdirSync(checkout, { recursive: true });
+      for (const entry of ["client", "server", "shared", "licenses", "index.client.tsx", "package.json", "tsconfig.json"]) {
+        cpSync(path.join(root, entry), path.join(checkout, entry), { recursive: true });
+      }
+      mkdirSync(path.join(checkout, "scripts"));
+      const script = path.join(checkout, "scripts/build-client.mjs");
+      cpSync(path.join(root, "scripts/build-client.mjs"), script);
+      const lock = JSON.parse(readFileSync(path.join(root, "package-lock.json"), "utf8")) as {
+        packages: Record<string, { dev?: boolean; os?: string[]; cpu?: string[] }>;
+      };
+      for (const [dir, pkg] of Object.entries(lock.packages)) {
+        if (!dir || pkg.dev || (pkg.os && !pkg.os.includes(process.platform)) || (pkg.cpu && !pkg.cpu.includes(process.arch))) continue;
+        cpSync(path.join(root, dir), path.join(checkout, dir), { recursive: true, dereference: true });
+      }
+
+      // Check stop order on every platform and native executable locking on Windows.
+      const preload = path.join(temp, "locked-esbuild.cjs");
+      writeFileSync(preload, `
+        const assert = require("node:assert/strict");
+        const fs = require("node:fs");
+        const { createRequire, syncBuiltinESMExports } = require("node:module");
+        const path = require("node:path");
+        const { Worker } = require("node:worker_threads");
+        const requireFromBuild = createRequire(process.argv[1]);
+        const esbuild = requireFromBuild("esbuild");
+        let stopped = false;
+        require.cache[requireFromBuild.resolve("esbuild")].exports = {
+          ...esbuild,
+          async stop() {
+            await esbuild.stop();
+            stopped = true;
+          },
+        };
+        const rmSync = fs.rmSync;
+        function holdWindowsExecutable() {
+          // A second esbuild service keeps the real executable mapped briefly after stop().
+          const signal = new Int32Array(new SharedArrayBuffer(4));
+          const hold = () => {
+            const { workerData: { modulePath, signal } } = require("node:worker_threads");
+            const esbuild = require(modulePath);
+            esbuild.transform("1").then(() => {
+              Atomics.store(signal, 0, 1);
+              Atomics.notify(signal, 0);
+              Atomics.wait(signal, 0, 1, 10_000);
+              setTimeout(() => esbuild.stop(), 500);
+            }, (error) => {
+              console.error(error);
+              Atomics.store(signal, 0, -1);
+              Atomics.notify(signal, 0);
+            });
+          };
+          new Worker("(" + hold.toString() + ")()", {
+            eval: true, execArgv: [], workerData: { modulePath: requireFromBuild.resolve("esbuild"), signal },
+          });
+          try {
+            Atomics.wait(signal, 0, 0, 10_000);
+            assert.equal(Atomics.load(signal, 0), 1, "the second esbuild service must be running");
+            const binary = requireFromBuild.resolve("@esbuild/win32-" + process.arch + "/esbuild.exe");
+            assert.throws(() => rmSync(binary), { code: /^(EPERM|EBUSY|EACCES)$/ });
+          } finally {
+            Atomics.store(signal, 0, 2);
+            Atomics.notify(signal, 0);
+          }
+        }
+        fs.rmSync = (target, options) => {
+          if (target === path.join(process.cwd(), "node_modules")) {
+            assert.ok(stopped, "EPERM: esbuild is still running");
+            assert.ok(options.maxRetries > 0 && options.retryDelay > 0, "allow time for the executable to unlock");
+            if (process.platform === "win32") holdWindowsExecutable();
+          }
+          rmSync(target, options);
+        };
+        syncBuiltinESMExports();
+      `);
+      const run = spawnSync(process.execPath, ["--require", preload, script, "--install"], {
+        cwd: checkout, encoding: "utf8", timeout: 90_000,
+      });
+      expect(run.error).toBeUndefined();
+      expect(run.status, run.stderr).toBe(0);
+      expect(readdirSync(checkout).filter((entry) => INSTALL_PRUNE.includes(entry))).toEqual([]);
+      expect(existsSync(path.join(checkout, "index.client.ts"))).toBe(true);
+    } finally {
+      rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  }, 120_000);
 
   it("splits the Tasks board off, shares every module both sides need, and copies none", async () => {
     const { clientEntry, chunkModule } = await import("../../scripts/build-client.mjs");

@@ -54,9 +54,9 @@ outside scrolling clips and within the viewport.
 - The board uses its own card and lane geometry: card 8
   (`CARD_RADIUS`), lane panel 5 (`PANEL_RADIUS`), detail card 12 (`DETAIL_CARD`), menu 12
   (`MENU.radius`), control rows 6, and circular icon-only toolbar buttons.
-- Lines: borders, dividers and pills are a hairline (`HAIRLINE`); action buttons are 0.5
-  (`BUTTON_LINE`, see [Buttons](#look)); a dashed subagent card and a card's inner block divider
-  are 1. `devicePixel()` gives one device pixel on the web.
+- Lines: borders, dividers and pills are a hairline (`HAIRLINE`); action buttons and a card's inner
+  block dividers are 0.5 (`BUTTON_LINE`, see [Buttons](#look)); a dashed subagent card is 1.
+  `devicePixel()` gives one device pixel on the web.
 
 ### Mobile bottom sheets
 
@@ -242,6 +242,14 @@ For these icon-only switches, the archive slash and hidden-subtask badge appear 
 Audit the remaining chat, settings and detail controls separately rather than treating them as automatic changes. Reconcile each implemented control's description here in the same change. Measure the actual icon box and wrappers; update fitting calculations with visual gaps. Check `en` and `zh`, large system text, dark and light themes, and desktop, tablet and phone. Mockups are not native-client verification.
 
 ### Timeline icon family
+
+Timeline cards use the code surface and a 6 pt corner radius. The compact header
+holds the title, status and icon actions. The body uses the card's width.
+Translate appears with the other header actions when translation is enabled and
+the card has a translatable body. Icon actions keep their accessible names and
+hover tips. Approval, submission and stop actions keep their visible labels.
+Codex writing cards keep their framed document layout and use icons for header
+actions.
 
 Every icon in the timeline is one line family: the host's Lucide set, drawn at the host's stroke.
 A tool row, a preview header, a hub or agent card all draw from it. Where a call belongs to a

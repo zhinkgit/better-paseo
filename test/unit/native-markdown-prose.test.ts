@@ -5,6 +5,7 @@ import { nativeProseSource, escapeProse, groupNativeParagraphs, nativeBlockSourc
 
 const copy = vi.hoisted(() => vi.fn(async () => true));
 const readText = vi.hoisted(() => vi.fn(async ({ path }: { path: string }) => ({ path, text: "file contents" as string | null, bytes: 13 as number | null, error: null as string | null, errorKind: undefined as "missing" | undefined })));
+const openPath = vi.hoisted(() => vi.fn(async () => ({ error: null })));
 const toastError = vi.hoisted(() => vi.fn());
 const input = vi.hoisted(() => ({ hover: false }));
 vi.mock("../../client/ui/use-input-capabilities", () => ({
@@ -17,7 +18,8 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   return { Icon: (props: object) => React.createElement("Icon", props), ScrollView: rn.ScrollView,
     Modal: rn.View, TextInput: rn.TextInput, useToast: () => ({ error: toastError }) };
 });
-vi.mock("@getpaseo/plugin/client", () => ({ useSettings: () => ({ data: undefined }), useRpc: (rpc?: { name?: string }) => rpc?.name === "file.text" ? readText : async () => null, usePaseo: () => null }));
+const openExternalUrl = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("@getpaseo/plugin/client", () => ({ useSettings: () => ({ data: undefined }), useRpc: (rpc?: { name?: string }) => rpc?.name === "file.text" ? readText : rpc?.name === "file.reveal" ? openPath : async () => null, usePaseo: () => null, openExternalUrl }));
 await import("./helpers/quiet-renderer");
 const { default: TestRenderer, act } = await import("react-test-renderer");
 const { MarkdownView } = await import("../../client/components/markdown/markdown-view");
@@ -56,11 +58,11 @@ describe("native prose source", () => {
     const source = nativeProseSource(inline("[**docs**](https://example.com) `src/a.ts:42` [file](file:///tmp/a%20b.md) ![alt](https://example.com/a.png) [bad](javascript:alert)"));
     expect(source.links).toEqual([
       { kind: "url", target: "https://example.com" }, { kind: "path", target: "src/a.ts:42" },
-      { kind: "file", target: "/tmp/a b.md" }, { kind: "url", target: "https://example.com/a.png" },
+      { kind: "file", target: "/tmp/a b.md", copyLabel: "file" }, { kind: "url", target: "https://example.com/a.png" },
       { kind: "url", target: "javascript:alert" },
     ]);
     expect(source.markdown).toContain("[**docs**](bc-prose://0)");
-    expect(source.markdown).toContain("[`src/a.ts:42`](bc-prose://1)");
+    expect(source.markdown).toContain("[**`src/a.ts:42`**](bc-prose://path/1)");
     expect(source.markdown).not.toContain("![");
   });
   it("puts a favicon before a web link only where the policy allows, and lists every web host", () => {
@@ -87,7 +89,12 @@ describe("native prose source", () => {
     const path = "output/pdf/第4课冀中的地道战与园地四_词语整理_A4.pdf";
     const source = nativeProseSource(inline(`PDF 已放在 \`${path}\`。`));
     expect(source.links).toEqual([{ kind: "path", target: path }]);
-    expect(source.markdown).toContain(`[\`${path}\`](bc-prose://0)`);
+    expect(source.markdown).toContain(`[**\`${path}\`**](bc-prose://path/0)`);
+  });
+
+  it("bolds an inline file path once and keeps ordinary code at its original weight", () => {
+    const source = nativeProseSource(inline("`npm` `google/gemini-4-neon` `.worktrees/review` **`docs/guide.md`** `README.md`"));
+    expect(source.markdown).toBe("`npm` `google/gemini-4-neon` [**`.worktrees/review`**](bc-prose://path/0) **[`docs/guide.md`](bc-prose://path/1)** [**`README.md`**](bc-prose://path/2)");
   });
   it("bounds paragraph grouping and leaves code fences, tables and local images separate", () => {
     const paragraphs = Array.from({ length: 9 }, (_, index) => `Paragraph ${index}\n\n`);
@@ -120,10 +127,37 @@ async function render(source: string, streaming = false) {
 const native = (renderer: ReturnType<typeof TestRenderer.create>) => renderer.root.findAll((node) =>
   String(node.type) === "EnrichedMarkdownText" || String(node.type) === "EnrichedMarkdown");
 
+describe("inline path theme color", () => {
+  it.each(["web", "android"] as const)("highlights file paths in inline code on %s", async (platform) => {
+    os.__rnMockOS = platform;
+    const themed = buildThemeTokens({ ...colors, accent: "#20744a" }, undefined, { platform });
+    const styles = buildStyles(themed, "document", metrics);
+    const { StyleSheet } = await import("react-native");
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(MarkdownProse, {
+      context: { ...context, tokens: themed, styles },
+      tokens: inline("`git status` and **`docs/guide.md`** and `README.md`"),
+    })); });
+    try {
+      const spans = renderer.root.findAll((node) => String(node.type) === "Text");
+      const styleOf = (label: string) =>
+        StyleSheet.flatten(spans.find((node) => node.props.children === label)!.props.style);
+      expect(styleOf("docs/guide.md")).toMatchObject({ color: "#7dab94", fontFamily: themed.fontMono, fontWeight: "700" });
+      expect(styleOf("README.md")).toMatchObject({ color: "#7dab94", fontFamily: themed.fontMono, fontWeight: "700" });
+      expect(styleOf("git status")?.color).toBe(styles.codeSpan.color);
+      expect(styleOf("git status")?.fontWeight).toBe(styles.codeSpan.fontWeight);
+    } finally {
+      await act(async () => renderer.unmount());
+    }
+  });
+});
+
 describe("iOS Markdown prose", () => {
-  it("uses one selectable native view across all inline runs, with existing reading styles", async () => {
+  it("uses one selectable EnrichedMarkdown view across all inline runs, with existing reading styles", async () => {
     const renderer = await render("See **bold** and *italic* with `value`.");
     expect(native(renderer)).toHaveLength(1);
+    expect(String(native(renderer)[0]!.type)).toBe("EnrichedMarkdown");
+    expect(renderer.root.findAll((node) => String(node.type) === "EnrichedMarkdownText")).toHaveLength(0);
     expect(native(renderer)[0]!.props).toMatchObject({ selectable: true, enableLinkPreview: false,
       enableBlockContextMenu: false, streamingAnimation: false, allowTrailingMargin: false,
       markdownStyle: { paragraph: { color: tokens.foreground, marginBottom: variantMetrics("document", tokens.typography.content.size).blockGap },
@@ -134,7 +168,7 @@ describe("iOS Markdown prose", () => {
   it("covers headings, lists and quotes without replacing the table's cell renderer", async () => {
     const renderer = await render("# Heading\n\n- list **body**\n\n> quoted body\n\n| col |\n| --- |\n| cell |");
     expect(native(renderer).map((node) => node.props.markdown)).toEqual(["Heading", "- list **body**", "quoted body"]);
-    expect(String(native(renderer)[1]!.type)).toBe("EnrichedMarkdown");
+    expect(native(renderer).map((node) => String(node.type))).toEqual(["EnrichedMarkdown", "EnrichedMarkdown", "EnrichedMarkdown"]);
     expect(renderer.root.findAll((node) => String(node.type) === "Text" && node.props.testID === "markdown-table-cell")).toHaveLength(2);
     await act(async () => renderer.unmount());
   });
@@ -176,7 +210,7 @@ describe("iOS Markdown prose", () => {
     expect(JSON.stringify(streamed.toJSON())).toBe(JSON.stringify(complete.toJSON()));
     await act(async () => { streamed.unmount(); complete.unmount(); });
   });
-  it("copies the resolved path on touch and refuses unsafe URL schemes", async () => {
+  it("copies the displayed path and line number on touch and refuses unsafe URL schemes", async () => {
     const open = vi.spyOn(Linking, "openURL");
     let renderer!: ReturnType<typeof TestRenderer.create>;
     await act(async () => { renderer = TestRenderer.create(React.createElement(PathContext.Provider,
@@ -184,9 +218,14 @@ describe("iOS Markdown prose", () => {
       React.createElement(MarkdownProse, { context, style: context.styles.paragraph,
         tokens: inline("`src/a.ts:42` [bad](javascript:alert) [docs](https://example.com)") })));
     });
-    const press = native(renderer)[0]!.props.onLinkPress;
-    await act(async () => { press({ nativeEvent: { url: "bc-prose://0" } }); });
-    expect(copy).toHaveBeenCalledWith("/project/src/a.ts", expect.objectContaining({ label: "Copy path" }));
+    const props = native(renderer)[0]!.props;
+    expect(props.markdownStyle.linkVariants).toEqual([
+      expect.objectContaining({ pattern: "^bc-prose://path/", color: tokens.codePath }),
+    ]);
+    expect(props.markdown).toContain("[**`src/a.ts:42`**](bc-prose://path/0)");
+    const press = props.onLinkPress;
+    await act(async () => { press({ nativeEvent: { url: "bc-prose://path/0" } }); });
+    expect(copy).toHaveBeenCalledWith("src/a.ts:42", { feedback: "toast" });
     press({ nativeEvent: { url: "bc-prose://1" } });
     expect(open).not.toHaveBeenCalled();
     press({ nativeEvent: { url: "bc-prose://2" } });
@@ -194,6 +233,23 @@ describe("iOS Markdown prose", () => {
     press({ nativeEvent: { url: "bc-prose://999" } });
     expect(open).toHaveBeenCalledTimes(1);
     await act(async () => renderer.unmount());
+  });
+  it("delegates paseo: deep links on iOS native prose to openExternalUrl without calling Linking.openURL", async () => {
+    const open = vi.spyOn(Linking, "openURL");
+    const url = "paseo://h/example-host/agent/example-agent";
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(MarkdownProse, {
+      context, style: context.styles.paragraph, tokens: inline(`[Open agent](${url})`),
+    })); });
+    try {
+      const props = native(renderer)[0]!.props;
+      expect(props.markdown).toContain("[**Open agent**](bc-prose://0)");
+      props.onLinkPress({ nativeEvent: { url: "bc-prose://0" } });
+      expect(openExternalUrl).toHaveBeenCalledExactlyOnceWith(url);
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => renderer.unmount());
+    }
   });
   it("adds a link's favicon only once it is known to load, and never underlines", async () => {
     const { Image } = await import("react-native");
@@ -212,14 +268,40 @@ describe("iOS Markdown prose", () => {
     expect(props.markdownStyle.inlineImage).toEqual({ size: 14 });
     await act(async () => renderer.unmount());
   });
-  it("preserves spaces in a local Markdown link when pressed", async () => {
+  it("copies the label of a local Markdown link with spaces in the destination", async () => {
     let renderer!: ReturnType<typeof TestRenderer.create>;
     await act(async () => { renderer = TestRenderer.create(React.createElement(PathContext.Provider,
       { value: { roots: [], mode: "relative", cwd: "/project" } },
       React.createElement(MarkdownProse, { context, tokens: inline("[preview](<docs/Better Paseo Icon.html>)") })));
     });
     await act(async () => native(renderer)[0]!.props.onLinkPress({ nativeEvent: { url: "bc-prose://0" } }));
-    expect(copy).toHaveBeenCalledWith("/project/docs/Better Paseo Icon.html", expect.objectContaining({ label: "Copy path" }));
+    expect(copy).toHaveBeenCalledWith("preview", { feedback: "toast" });
+    await act(async () => renderer.unmount());
+  });
+  it("copies a web link on a hold on Android and opens it on a tap", async () => {
+    os.__rnMockOS = "android";
+    const open = vi.spyOn(Linking, "openURL");
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(MarkdownProse,
+      { context, tokens: inline("[docs](https://example.com)") }));
+    });
+    const link = renderer.root.findAll((node) => node.props.accessibilityRole === "link" && node.props.onPress)[0]!;
+    await act(async () => link.props.onLongPress());
+    expect(copy).toHaveBeenCalledWith("https://example.com", expect.objectContaining({ label: "Copy link" }));
+    expect(open).not.toHaveBeenCalled();
+    link.props.onPress();
+    expect(open).toHaveBeenCalledWith("https://example.com");
+    await act(async () => renderer.unmount());
+  });
+  it("leaves a hold on a web link to the browser on desktop", async () => {
+    os.__rnMockOS = "web";
+    input.hover = true;
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(MarkdownProse,
+      { context, tokens: inline("[docs](https://example.com)") }));
+    });
+    const link = renderer.root.findAll((node) => node.props.accessibilityRole === "link" && node.props.onPress)[0]!;
+    expect(link.props.onLongPress).toBeUndefined();
     await act(async () => renderer.unmount());
   });
   it("opens a text file link in the details panel on a phone instead of copying it", async () => {
@@ -238,16 +320,16 @@ describe("iOS Markdown prose", () => {
     expect(readDetails("ios-file").openId).toBe("ios-file:file:/project/notes/plan.md");
     expect(copy).not.toHaveBeenCalled();
     // A path in inline code opens the same way, without its line number.
-    await act(async () => native(renderer)[0]!.props.onLinkPress({ nativeEvent: { url: "bc-prose://2" } }));
+    await act(async () => native(renderer)[0]!.props.onLinkPress({ nativeEvent: { url: "bc-prose://path/2" } }));
     expect(readDetails("ios-file").openId).toBe("ios-file:file:/project/claude-code/settings.json");
     expect(copy).not.toHaveBeenCalled();
     await act(async () => native(renderer)[0]!.props.onLinkPress({ nativeEvent: { url: "bc-prose://1" } }));
-    expect(copy).toHaveBeenCalledWith("/project/shot.pdf", expect.objectContaining({ label: "Copy path" }));
+    expect(copy).toHaveBeenCalledWith("shot", { feedback: "toast" });
     await act(async () => renderer.unmount());
     detailsApi.close("ios-file");
     resetEnhancerPreferences();
   });
-  it("reports a missing inline code path on a phone without opening the details drawer", async () => {
+  it("copies a missing inline code path on a phone without opening the details drawer", async () => {
     const { updateEnhancerPreferences, resetEnhancerPreferences } = await import("../../client/preferences");
     const { BlockPlacementContext } = await import("../../client/details/contracts");
     const { detailsApi, readDetails } = await import("../../client/details/details-store");
@@ -265,19 +347,60 @@ describe("iOS Markdown prose", () => {
         React.createElement(BlockPlacementContext.Provider, { value: { agentId, at: 1, kind: "activity" } },
           React.createElement(MarkdownProse, { context, tokens: inline("打开 `claude-code/settings.json`") }))));
       });
-      act(() => native(renderer)[0]!.props.onLinkPress({ nativeEvent: { url: "bc-prose://0" } }));
+      act(() => native(renderer)[0]!.props.onLinkPress({ nativeEvent: { url: "bc-prose://path/0" } }));
       expect(readText).toHaveBeenCalledExactlyOnceWith({ cwd: "/project", path });
       expect(readDetails(agentId).openId).toBeNull();
       await act(async () => finish({ path, text: null, bytes: null, error: "ENOENT", errorKind: "missing" }));
       expect(readDetails(agentId).openId).toBeNull();
-      expect(toastError).toHaveBeenCalledExactlyOnceWith(`daemon 主机上没有这个文件：${path}`);
-      expect(copy).not.toHaveBeenCalled();
+      expect(copy).toHaveBeenCalledExactlyOnceWith("claude-code/settings.json", { feedback: "toast" });
+      expect(toastError).not.toHaveBeenCalled();
     } finally {
       act(() => renderer?.unmount());
       detailsApi.close(agentId);
       resetTextFiles();
       resetEnhancerPreferences();
     }
+  });
+
+  it.each(["ios", "android"])("copies the displayed hidden directory, line reference and link label on %s", async (platform) => {
+    os.__rnMockOS = platform;
+    const source = "`.worktrees/review` `src/a.ts:42` [Test report](reports/result.pdf)";
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(PathContext.Provider,
+      { value: { roots: [], mode: "relative", cwd: "/project" } },
+      React.createElement(MarkdownProse, { context, tokens: inline(source) })));
+    });
+    try {
+      const links = renderer.root.findAll((node) => String(node.type) === "Text" && node.props.accessibilityRole === "link");
+      for (const [index, label] of [".worktrees/review", "src/a.ts:42", "Test report"].entries()) {
+        await act(async () => platform === "ios"
+          ? native(renderer)[0]!.props.onLinkPress({ nativeEvent: { url: `bc-prose://${index < 2 ? "path/" : ""}${index}` } })
+          : links[index]!.props.onPress());
+        expect(copy).toHaveBeenNthCalledWith(index + 1, label, { feedback: "toast" });
+      }
+    } finally {
+      await act(async () => renderer.unmount());
+    }
+  });
+
+  it("copies the pressed code verbatim when the daemon cannot reveal it", async () => {
+    const { revealWithSetting } = await import("../../client/i18n/file-open-error");
+    os.__rnMockOS = "web";
+    input.hover = true;
+    const open = vi.fn(async () => ({ error: "No such file or folder", errorKind: "missing" as const }));
+    const reveal = (path: string, onMissing?: () => void) =>
+      revealWithSetting(open, { show: vi.fn(), error: toastError }, "/project", path, onMissing);
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(PathContext.Provider,
+      { value: { roots: [], mode: "relative", cwd: "/project", reveal } },
+      React.createElement(MarkdownProse, { context, tokens: inline("`.worktrees/missing`") })));
+    });
+    const link = renderer.root.findAll((node) => node.props.accessibilityRole === "link" && node.props.onPress)[0]!;
+    await act(async () => link.props.onPress());
+    expect(open).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: "/project/.worktrees/missing" }));
+    expect(copy).toHaveBeenCalledExactlyOnceWith(".worktrees/missing", { feedback: "toast" });
+    expect(toastError).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
   });
 
   it("opens the complete local Markdown destination on desktop", async () => {
@@ -291,7 +414,8 @@ describe("iOS Markdown prose", () => {
     });
     const link = renderer.root.findAll((node) => node.props.accessibilityRole === "link" && node.props.onPress)[0]!;
     await act(async () => link.props.onPress());
-    expect(reveal).toHaveBeenCalledWith("/tmp/Better Paseo Icon.html");
+    expect(openPath).toHaveBeenCalledWith({ cwd: "/project", path: "/tmp/Better Paseo Icon.html", browser: true });
+    expect(reveal).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
   });
   for (const platform of ["web", "android"]) it(`keeps ${platform} on the existing inline renderer`, async () => {

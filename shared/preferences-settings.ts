@@ -39,6 +39,7 @@ export const TIMELINE_LEVELS = ["simple", "standard", "detailed"] as const;
 export const TOOL_DETAILS = ["collapsed", "expand-failed"] as const;
 export const PATH_DISPLAYS = ["relative", "absolute"] as const;
 export const ROW_LABEL_STYLES = ["icon", "label", "both"] as const;
+export const PASS_THROUGH_TOOLS_MAX_LENGTH = 2000;
 export const MARKDOWN_VARIANTS_STORED = ["document", "compact", "terminal"] as const;
 export const SETTINGS_LANGUAGES = ["system", "en", "zh"] as const;
 /** The desktop hover preview's delay, in seconds, typed by the reader. */
@@ -161,10 +162,13 @@ export const preferencesSchema = z.preprocess((raw) => migrateHoverDelay(migrate
   timelineLevel: z.enum(TIMELINE_LEVELS).catch("standard"),
   enhancedUserBubble: flag(false),
   selectionActions: flag(true),
+  tableTextSelection: flag(false),
   assistantMarkdown: flag(true),
-  liveUiReplies: flag(false),
+  liveUiReplies: flag(true),
   passthroughAskQuestion: flag(true),
   disableLocalFileLinks: flag(true),
+  showReplyFooter: flag(true),
+  passThroughTools: z.string().trim().max(PASS_THROUGH_TOOLS_MAX_LENGTH).catch(""),
   googleFavicons: flag(false),
   linkTitles: flag(true),
   markdownVariant: z.enum(MARKDOWN_VARIANTS_STORED).catch("document"),

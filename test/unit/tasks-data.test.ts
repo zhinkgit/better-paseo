@@ -1,6 +1,6 @@
 import React from "react";
 import TestRenderer, { act } from "react-test-renderer";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListOptions, PaseoProject, PaseoProviderModelsResult } from "@getpaseo/client";
 import { ATTENTION_CLEAR_HOLD_MS, LIST_RECOVERY_DELAYS_MS, START_IDLE_HOLD_MS, START_INIT_HOLD_MS, filterLanes, holdTasks, releaseTasksHolds, setLabelDefinitionsLoader, setTasksArchivedLane, setLastTurnLoader, setParentOriginsLoader, setProjectIconsLoader, setReadMarksLoader, setSubagentLoader, useTaskCounts, useTasks, withActiveSubtasks, type CountScope, withLastTurn, withReadMark, withSubagentCards, withSubagents, withUnreadMark, setUnreadMarksLoader, setUnreadClearer, openedTask, planTitle, type LastTurnLoader, type TasksHandle } from "../../client/tasks/data";
 import type { ProviderSubagent } from "../../shared/tasks-rpc";
@@ -138,6 +138,58 @@ it("identifies scheduled agents from their own schedule label", async () => {
     expect(mounted.current.byId.get("ordinary")?.scheduled).toBe(true);
   } finally {
     mounted.unmount();
+  }
+});
+
+it("shows unparented dispatched workers without linking their requester or exposing helpers", async () => {
+  const labels = { "paseo-bots.asked-in": "requester", "paseo-bots.session-role": "dispatched-worker" };
+  const linked = activeAgent("linked", { status: "running", workspaceId: "ws-bg", background: true, labels: { ...labels, "paseo.parent-agent-id": "parent" } });
+  const fake = createFakePaseo({
+    agents: [
+      activeAgent("requester", { status: "idle", requiresAttention: true, attentionReason: "finished" }),
+      activeAgent("worker", { status: "running", workspaceId: "ws-bg", background: true, labels }),
+      linked,
+      activeAgent("parent", { status: "idle" }),
+      activeAgent("helper", { status: "running", workspaceId: "helper-only", background: true }),
+    ],
+    workspaces: [workspace(), makeWorkspace({ id: "ws-bg", background: true, labels: ["dispatch"] }), makeWorkspace({ id: "helper-only", background: true, labels: ["internal"] })],
+  });
+  setSubagentLoader(async () => ({ version: "empty", subagents: [] }));
+  setParentOriginsLoader(async () => ({ version: "1", origins: [{ agentId: "linked", parentAgentId: "parent" }] }));
+  const mounted = await mountTasks(fake);
+  let counts!: ReturnType<typeof useTaskCounts>;
+  function Sidebar() {
+    counts = useTaskCounts(fake.paseo, true);
+    return null;
+  }
+  let sidebar!: Renderer;
+  await act(async () => { sidebar = TestRenderer.create(React.createElement(Sidebar)); });
+  try {
+    await vi.waitFor(() => expect(mounted.current.lanes.running.cards.map(({ id }) => id).sort()).toEqual(["parent", "worker"]));
+    expect(mounted.current.workspaces.map(({ id }) => id)).toContain("ws-bg");
+    expect(mounted.current.workspaces.map(({ id }) => id)).not.toContain("helper-only");
+    expect(mounted.current.labels.map(({ name }) => name)).toContain("dispatch");
+    expect(mounted.current.labels.map(({ name }) => name)).not.toContain("internal");
+    expect(filterLanes(mounted.current.lanes, { ...EMPTY_FILTERS, workspaceIds: ["ws-bg"] }).running.cards.map(({ id }) => id)).toEqual(["worker"]);
+    expect(counts.running).toBe(2);
+    expect(mounted.current.byId.get("worker")).toMatchObject({ parent: null, location: { workspaceId: "ws-bg" } });
+    expect(mounted.current.byId.get("requester")).toMatchObject({ lane: "review", children: [] });
+    expect(mounted.current.byId.get("parent")?.children.map(({ id }) => id)).toEqual(["linked"]);
+    await act(async () => {
+      fake.upsertAgent(activeAgent("worker", { status: "idle", workspaceId: "ws-bg", background: true, labels, updatedAt: recentIso(0), requiresAttention: true, attentionReason: "finished" }));
+    });
+    expect(filterLanes(mounted.current.lanes, { ...EMPTY_FILTERS, workspaceIds: ["ws-bg"] }).review.cards.map(({ id }) => id)).toEqual(["worker"]);
+    expect(counts).toMatchObject({ running: 1, review: 2 });
+    await act(async () => {
+      fake.upsertAgent({ ...linked, labels, updatedAt: recentIso(0) });
+    });
+    expect(mounted.current.lanes.running.cards.map(({ id }) => id)).toEqual(["linked"]);
+    await vi.waitFor(() => expect(mounted.current.byId.get("linked")?.parent).toMatchObject({ id: "parent", detached: true }));
+  } finally {
+    act(() => sidebar.unmount());
+    mounted.unmount();
+    setParentOriginsLoader(null);
+    setSubagentLoader(null);
   }
 });
 
@@ -2248,6 +2300,22 @@ describe("Tasks data store", () => {
     expect(filterLanes(restored, filters).archived.cards.map((card) => card.id)).toEqual(["child"]);
   });
 
+  it("folds a child only under its parent on its own host, not another host's task under the parent's id", () => {
+    const sample = sampleCards().find((card) => card.id === "sample-done")!;
+    const studio = { id: "studio", label: "Studio", local: false, online: true };
+    // The board draws this host's `p`; Studio's own `p` shares the id and is not on the board.
+    const parent: TaskCard = { ...sample, id: "p", title: "Parent here", lane: "archived", children: [] };
+    const child: TaskCard = { ...sample, id: "c", title: "Studio child", lane: "archived", host: studio, parent: { id: "p", title: "Studio parent", missing: false, archived: false, detached: true } };
+    const lanes = Object.fromEntries(LANE_ORDER.map((id) => [id, { id, cards: id === "archived" ? [parent, child] : [], hasMore: false, loading: false }])) as Record<LaneId, LaneModel>;
+    const folded = filterLanes(lanes, { query: "", workspaceIds: [], providers: [], labels: [], hideSubtasks: true });
+    expect(folded.archived.cards.map((card) => card.id)).toEqual(["p", "c"]);
+    expect(folded.archived.cards[0]?.children).toEqual([]);
+    // A running subtask whose parent id names another host's task keeps its own card too.
+    const running: TaskCard = { ...sample, id: "r", lane: "running", status: "running", host: studio, parent: { id: "p", title: "Studio parent", missing: false, archived: false } };
+    const live = Object.fromEntries(LANE_ORDER.map((id) => [id, { id, cards: id === "running" ? [{ ...parent, lane: "running" as const, status: "running" as const, children: [{ id: "r" } as never] }, running] : [], hasMore: false, loading: false }])) as Record<LaneId, LaneModel>;
+    expect(filterLanes(live, { query: "", workspaceIds: [], providers: [], labels: [], hideSubtasks: true }).running.cards.map((card) => card.id)).toEqual(["p", "r"]);
+  });
+
   it("keeps an archived detached child on its own card when its archived parent is itself folded away", () => {
     const sample = sampleCards().find((card) => card.id === "sample-done")!;
     const row = (card: TaskCard): TaskChild => ({ id: card.id, title: card.title, status: card.status, provider: card.provider, modelLabel: card.modelLabel, thinkingLabel: card.thinkingLabel, modeLabel: card.modeLabel, context: card.context, lane: card.lane, timing: card.timing });
@@ -2298,6 +2366,30 @@ describe("Tasks data store", () => {
     const deepLanes = filterLanes({ ...lanes, archived: { ...lanes.archived, cards: deep } }, filters);
     expect(deepLanes.archived.cards).toHaveLength(10_000);
     expect(deepLanes.archived.cards.at(-1)?.children.map((item) => item.id)).toEqual(["deep-19999"]);
+  });
+
+  it("keeps workspace option identity for active and history views independently", async () => {
+    const labels = { "paseo-bots.session-role": "dispatched-worker" };
+    const agent = activeAgent("foreground", { status: "running" });
+    const fake = createFakePaseo({
+      agents: [agent, activeAgent("worker", { status: "closed", workspaceId: "ws-bg", background: true, labels, updatedAt: recentIso(1_000) })],
+      workspaces: [workspace(), makeWorkspace({ id: "ws-bg", background: true })],
+    });
+    const history = await mountTasks(fake);
+    const active = await mountTasks(fake, "24h", false);
+    try {
+      await vi.waitFor(() => expect(history.current.workspaces.map(({ id }) => id)).toContain("ws-bg"));
+      expect(active.current.workspaces.map(({ id }) => id)).not.toContain("ws-bg");
+      const historyOptions = history.current.workspaces;
+      const activeOptions = active.current.workspaces;
+      await act(async () => { fake.upsertAgent({ ...agent, title: "Updated title", updatedAt: recentIso(0) }); });
+      expect(history.current.byId.get(agent.id)?.title).toBe("Updated title");
+      expect(history.current.workspaces).toBe(historyOptions);
+      expect(active.current.workspaces).toBe(activeOptions);
+    } finally {
+      active.unmount();
+      history.unmount();
+    }
   });
 
   it("keeps the board quiet for a workspace update that changes nothing it shows, and keeps its workspace options", async () => {
@@ -2566,6 +2658,280 @@ describe("Tasks data store", () => {
     } finally {
       mounted.unmount();
     }
+  });
+
+  describe("a reconnect's queued read of the whole workspace list", () => {
+    const GATE = "Update the host to use background workspaces.";
+    /** Full reads of the workspace list (not the subscription's own list call). */
+    function checkReads(fake: Fake) {
+      return fake.calls.filter((call) => call.method === "workspaces.list" && !(call.input as { subscribe?: unknown }).subscribe).length;
+    }
+    /** Fire the timers due within `ms` (the queued check is one), then let what they start land. */
+    async function runTimers(ms = 0) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+        for (let index = 0; index < 48; index += 1) await Promise.resolve();
+      });
+    }
+    async function mountSettled(fake: Fake) {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const mounted = await mountTasks(fake, "24h", false);
+      for (let round = 0; round < 3; round += 1) await runTimers();
+      return mounted;
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("skips the read when the reconnect's workspace snapshot placed the new workspace before it ran", async () => {
+      const fake = createFakePaseo({ agents: [activeAgent("a", { status: "running" })] });
+      const mounted = await mountSettled(fake);
+      try {
+        const before = checkReads(fake);
+        // Made while disconnected: a workspace and a task in it. Both lists come back.
+        fake.setWorkspaceSilently(makeWorkspace({ id: "ws-new" }));
+        fake.setAgentSilently(activeAgent("b", { status: "running", workspaceId: "ws-new" }));
+        await act(async () => {
+          fake.reconnectSubscriptions();
+          for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        });
+        for (let round = 0; round < 3; round += 1) await runTimers();
+        expect(checkReads(fake) - before).toBe(0);
+        expect(mounted.current.byId.get("b")?.lane).toBe("running");
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it("still reads when only the agent snapshot came back, and places the task", async () => {
+      const fake = createFakePaseo({ agents: [activeAgent("a", { status: "running" })] });
+      const mounted = await mountSettled(fake);
+      try {
+        const before = checkReads(fake);
+        fake.setWorkspaceSilently(makeWorkspace({ id: "ws-new" }));
+        fake.setAgentSilently(activeAgent("b", { status: "running", workspaceId: "ws-new" }));
+        await act(async () => {
+          fake.reconnectAgentSubscription(0);
+          for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        });
+        // Its workspace is not placed: the task waits off the board for the read.
+        expect(mounted.current.byId.has("b")).toBe(false);
+        for (let round = 0; round < 3; round += 1) await runTimers();
+        expect(checkReads(fake) - before).toBe(1);
+        expect(mounted.current.byId.get("b")?.lane).toBe("running");
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it("skips the read when a live workspace update placed the workspace before it ran", async () => {
+      const fake = createFakePaseo({ agents: [activeAgent("a", { status: "running" })] });
+      const mounted = await mountSettled(fake);
+      try {
+        const before = checkReads(fake);
+        const fresh = makeWorkspace({ id: "ws-new" });
+        fake.setWorkspaceSilently(fresh);
+        fake.setAgentSilently(activeAgent("b", { status: "running", workspaceId: "ws-new" }));
+        await act(async () => {
+          fake.reconnectAgentSubscription(0);
+          for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        });
+        expect(mounted.current.byId.has("b")).toBe(false);
+        // The workspace's upsert arrives before the queued read's timer fires.
+        await act(async () => {
+          fake.upsertWorkspace(fresh);
+          for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        });
+        for (let round = 0; round < 3; round += 1) await runTimers();
+        expect(checkReads(fake) - before).toBe(0);
+        expect(mounted.current.byId.get("b")?.lane).toBe("running");
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it("skips the read when the reconnect's complete list already knows the new task's workspace gone", async () => {
+      // A workspace made and archived while disconnected: its task is listed, the workspace is not.
+      const fake = createFakePaseo({ agents: [activeAgent("a", { status: "running" })], workspaces: [workspace()], archivedWorkspaceIds: ["ws-gone"] });
+      const mounted = await mountSettled(fake);
+      try {
+        const before = checkReads(fake);
+        fake.setAgentSilently(activeAgent("b", { status: "running", workspaceId: "ws-gone" }));
+        await act(async () => {
+          fake.reconnectSubscriptions();
+          for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        });
+        for (let round = 0; round < 3; round += 1) await runTimers();
+        expect(checkReads(fake) - before).toBe(0);
+        // Archived by its workspace, as a read would have settled it: off the board, the rest stays.
+        expect(mounted.current.byId.has("b")).toBe(false);
+        expect(mounted.current.byId.get("a")?.lane).toBe("running");
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it("still reads when the first workspace list failed, though no task waits on it any more", async () => {
+      const fake = createFakePaseo({ agents: [activeAgent("a", { status: "running" })] });
+      const workspacesApi = fake.paseo.workspaces as { list: (options: { subscribe?: unknown }) => Promise<unknown> };
+      const listWorkspaces = workspacesApi.list.bind(workspacesApi);
+      let refuse = true;
+      workspacesApi.list = async (options) => {
+        if (options.subscribe && refuse) {
+          refuse = false;
+          throw new Error("first list failed");
+        }
+        return listWorkspaces(options);
+      };
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const mounted = await mountTasks(fake, "24h", false);
+      try {
+        const before = checkReads(fake);
+        // The task that queued the read leaves before it runs; the board has still never read the list whole.
+        await act(async () => {
+          fake.removeAgent("a");
+          for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        });
+        await runTimers();
+        expect(checkReads(fake) - before).toBe(1);
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it("still reads after a failed read to clear its error, though a live update placed the workspace", async () => {
+      const fake = createFakePaseo({ agents: [activeAgent("a", { status: "running" })] });
+      const mounted = await mountSettled(fake);
+      try {
+        const fresh = makeWorkspace({ id: "ws-new" });
+        fake.setWorkspaceSilently(fresh);
+        fake.setAgentSilently(activeAgent("b", { status: "running", workspaceId: "ws-new" }));
+        fake.failWorkspacePages(new Error("list failed"));
+        await act(async () => {
+          fake.reconnectAgentSubscription(0);
+          for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        });
+        await runTimers();
+        expect(mounted.current.error).toBe("list failed");
+        fake.failWorkspacePages(null);
+        await act(async () => {
+          fake.upsertWorkspace(fresh);
+          for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        });
+        expect(mounted.current.byId.get("b")?.lane).toBe("running");
+        const before = checkReads(fake);
+        // The retry still reads: only a whole read clears the error it left.
+        await runTimers(5_000);
+        expect(checkReads(fake) - before).toBe(1);
+        expect(mounted.current.error).toBeNull();
+        expect(mounted.current.byId.get("b")?.lane).toBe("running");
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it("still reads after the subscription's later pages failed on a reconnect, though a live update placed the workspace", async () => {
+      // Two workspaces a page: the subscription's snapshot is only the fillers, "ws" and "ws-new" are on its second page.
+      const fillers = Array.from({ length: 2 }, (_, index) => makeWorkspace({ id: `filler-${index}` }));
+      const fake = createFakePaseo({ agents: [activeAgent("a", { status: "running" })], workspaces: [...fillers, workspace()], workspacePageSize: 2 });
+      /** Full reads of the list, not the subscription's own later pages (those carry a cursor). */
+      const wholeReads = () => fake.calls.filter((call) => {
+        const input = call.input as { subscribe?: unknown; page?: { cursor?: string | null } };
+        return call.method === "workspaces.list" && !input.subscribe && !input.page?.cursor;
+      }).length;
+      const mounted = await mountSettled(fake);
+      try {
+        // The first subscription read every page: the list is complete and nothing failed.
+        expect(mounted.current.error).toBeNull();
+        expect(mounted.current.byId.get("a")?.lane).toBe("running");
+        const fresh = makeWorkspace({ id: "ws-new" });
+        fake.setWorkspaceSilently(fresh);
+        fake.setAgentSilently(activeAgent("b", { status: "running", workspaceId: "ws-new" }));
+        // The reconnect's snapshot lands; its second page fails. Only the subscription's page error is left.
+        fake.failWorkspacePages(new Error("list failed"));
+        await act(async () => {
+          fake.reconnectSubscriptions();
+          for (let index = 0; index < 48; index += 1) await Promise.resolve();
+        });
+        expect(mounted.current.error).toBe("list failed");
+        expect(mounted.current.byId.has("b")).toBe(false);
+        fake.failWorkspacePages(null);
+        // The last unplaced workspace's upsert arrives before the queued read's timer fires.
+        await act(async () => {
+          fake.upsertWorkspace(fresh);
+          for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        });
+        expect(mounted.current.byId.get("b")?.lane).toBe("running");
+        expect(mounted.current.error).toBe("list failed");
+        const before = wholeReads();
+        // Nothing is left to place, but only a whole read clears the pages' error: its second page is held.
+        const release = fake.holdPages();
+        await runTimers();
+        expect(wholeReads() - before).toBe(1);
+        // One page in is not the whole list: the error stays until the last page lands.
+        expect(mounted.current.error).toBe("list failed");
+        await act(async () => {
+          release();
+          for (let index = 0; index < 48; index += 1) await Promise.resolve();
+        });
+        expect(wholeReads() - before).toBe(1);
+        expect(mounted.current.error).toBeNull();
+        expect(mounted.current.byId.get("a")?.lane).toBe("running");
+        expect(mounted.current.byId.get("b")?.lane).toBe("running");
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it("skips the host gate's retry once a live update placed the workspace", async () => {
+      const fake = createFakePaseo({ agents: [activeAgent("a", { status: "running" })] });
+      let accept = true;
+      let gatedReads = 0;
+      const workspacesApi = fake.paseo.workspaces as { list: (options: { subscribe?: unknown; filter?: { includeBackground?: boolean } }) => Promise<unknown> };
+      const listWorkspaces = workspacesApi.list.bind(workspacesApi);
+      workspacesApi.list = async (options) => {
+        if (!options.subscribe && options.filter?.includeBackground && !accept) {
+          gatedReads += 1;
+          throw new Error(GATE);
+        }
+        return listWorkspaces(options);
+      };
+      const mounted = await mountSettled(fake);
+      try {
+        const fresh = makeWorkspace({ id: "ws-new" });
+        fake.setWorkspaceSilently(fresh);
+        fake.setAgentSilently(activeAgent("b", { status: "running", workspaceId: "ws-new" }));
+        // The inclusive list landed before, so a refused read waits and asks again rather than read without the flag.
+        accept = false;
+        await act(async () => {
+          fake.reconnectAgentSubscription(0);
+          for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        });
+        await runTimers();
+        expect(gatedReads).toBe(1);
+        expect(mounted.current.error).toBeNull();
+        // While the workspace is still unplaced, the retry does ask again.
+        await runTimers(5_000);
+        expect(gatedReads).toBe(2);
+        expect(mounted.current.byId.has("b")).toBe(false);
+        expect(mounted.current.error).toBeNull();
+        await act(async () => {
+          fake.upsertWorkspace(fresh);
+          for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        });
+        expect(mounted.current.byId.get("b")?.lane).toBe("running");
+        const before = checkReads(fake);
+        // Nothing is left to place: the next retries ask for nothing, refused or not.
+        await runTimers(5_000);
+        await runTimers(5_000);
+        expect(gatedReads).toBe(2);
+        expect(checkReads(fake) - before).toBe(0);
+        expect(mounted.current.byId.get("b")?.lane).toBe("running");
+      } finally {
+        mounted.unmount();
+      }
+    });
   });
 
   it("indexes parent and direct child cards, and reads a missing parent once, unasked", async () => {
@@ -4379,6 +4745,32 @@ describe("Tasks data store", () => {
     expect(fallbackLabelColor("Feature")).toBe("#bb87fc");
   });
 
+  it("asks this host's daemon for no icon of another host's card's project", async () => {
+    const host = createFakePaseo({
+      agents: [activeAgent("a", { status: "running" })],
+      workspaces: [workspace()],
+      projects: [PROJECT],
+      withLabelsAndIcons: true,
+      projectIcons: { "project-id": { data: "aW1hZ2U=", mimeType: "image/png" } },
+    });
+    const mounted = await mountTasks(host, "24h", false);
+    try {
+      // A card of another host's, leaving after the host filter dropped its host: the same project id names that host's project.
+      await act(async () => {
+        mounted.current.requestProjectIcon("project-id", { host: { id: "studio", label: "Studio", local: false, online: true } });
+        for (let index = 0; index < 4; index += 1) await Promise.resolve();
+      });
+      expect(host.calls.filter((call) => call.method === "projects.icon")).toHaveLength(0);
+      await act(async () => {
+        mounted.current.requestProjectIcon("project-id", {});
+        for (let index = 0; index < 4; index += 1) await Promise.resolve();
+      });
+      expect(host.calls.filter((call) => call.method === "projects.icon")).toHaveLength(1);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
   it("gives the workspace options their project's key and loaded icon, so filter rows match the cards", async () => {
     const host = createFakePaseo({
       agents: [activeAgent("a", { status: "running" })],
@@ -5507,6 +5899,95 @@ describe("Tasks data store", () => {
       } finally {
         act(() => renderer.unmount());
         setSubagentLoader(null);
+      }
+    });
+
+    it("rechecks a retained parent when a list removes it during an older read", async () => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      setSubagentLoader(async () => ({ version: "1", subagents: [subagent("a", { status: "running" })] }));
+      const parent = activeAgent("parent", { status: "running", lastUserMessageAt: PROMPT });
+      const fake = createFakePaseo({ agents: [parent], workspaces: [workspace()] });
+      const mounted = await mountTasks(fake, "24h", false);
+      const release = fake.holdRefreshes();
+      const reads = () => fake.calls.filter(({ method }) => method === "agents.ref.refresh").length;
+      try {
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(mounted.current.byId.get("parent")?.children.map(({ id }) => id)).toEqual(["a"]);
+        await act(async () => {
+          fake.pushRemoveTo(parent.id, ({ filter }) => filter?.requiresAttention === true);
+        });
+        expect(reads()).toBe(1);
+        await act(async () => {
+          fake.setAgentSilently({ ...parent, status: "closed", archivedAt: recentIso(0) });
+          fake.pushRemoveTo(parent.id, ({ filter }) => filter?.statuses?.includes("running") === true);
+        });
+        expect(reads()).toBe(1);
+        await act(async () => { release(); });
+        expect(reads()).toBe(2);
+        expect(mounted.current.byId.has(parent.id)).toBe(false);
+      } finally {
+        release();
+        mounted.unmount();
+        setSubagentLoader(null);
+        vi.useRealTimers();
+      }
+    });
+
+    it("counts an off-list settled parent and its active provider subagent only while it runs", async () => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      let child = subagent("a", { status: "running" });
+      const loader = vi.fn(async (since?: string) => ({ version: child.status, subagents: since === child.status ? null : [child] }));
+      setSubagentLoader(loader);
+      const fake = createFakePaseo({ agents: [activeAgent("parent", { status: "idle", lastUserMessageAt: PROMPT })], workspaces: [workspace()] });
+      fake.failRefreshes(new Error("DAEMON_CONNECTION_LOST"));
+      let current!: ReturnType<typeof useTaskCounts>;
+      function Counts() {
+        current = useTaskCounts(fake.paseo, true);
+        return null;
+      }
+      let renderer!: Renderer;
+      await act(async () => { renderer = TestRenderer.create(React.createElement(Counts)); });
+      try {
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        const parentReads = () => fake.calls.filter(({ method }) => method === "agents.ref.refresh").length;
+        expect(parentReads()).toBe(1);
+        expect(current.running).toBe(0);
+        fake.failRefreshes(null);
+        await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+        expect(loader).toHaveBeenLastCalledWith("running");
+        expect(parentReads()).toBe(2);
+        expect(current.running).toBe(2);
+        child = { ...child, status: "completed" };
+        await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+        expect(current.running).toBe(0);
+      } finally {
+        act(() => renderer.unmount());
+        setSubagentLoader(null);
+        vi.useRealTimers();
+      }
+    });
+
+    it("releases an off-list parent as soon as a newer prompt dismisses its failure", async () => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      let child = subagent("a");
+      setSubagentLoader(async () => ({ version: child.status, subagents: [child] }));
+      const parent = activeAgent("parent", { status: "idle", lastUserMessageAt: PROMPT });
+      const fake = createFakePaseo({ agents: [parent], workspaces: [workspace()] });
+      const mounted = await mountTasks(fake, "24h", false);
+      try {
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(mounted.current.byId.get("parent")?.lane).toBe("review");
+        await act(async () => {
+          fake.pushUpsertTo({ ...parent, updatedAt: recentIso(0), lastUserMessageAt: recentIso(0) }, ({ filter }) => filter?.statuses?.includes("running") === true);
+          fake.deleteAgentSilently("parent");
+        });
+        child = { ...child, status: "running" };
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+        expect(mounted.current.byId.has("parent")).toBe(false);
+      } finally {
+        mounted.unmount();
+        setSubagentLoader(null);
+        vi.useRealTimers();
       }
     });
 
@@ -8220,6 +8701,41 @@ describe("Tasks data store, archived lane", () => {
       fake.failNextAgentList((options) => options.page?.cursor !== undefined, "server internal error");
       await act(async () => { await mounted.current.refresh(); });
       expect(mounted.current.error).toBe("server internal error");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("tracks workspaceArchiveState on an archived agent through unknown, archived, and active transitions", async () => {
+    const atTime = recentIso(60_000);
+    const ws = workspace();
+    const agent = activeAgent("archived-both", { workspaceId: ws.id, status: "closed", archivedAt: atTime, updatedAt: atTime, lastUserMessageAt: atTime });
+    const fake = createFakePaseo({ agents: [], workspaces: [] });
+    const mounted = await mountArchived(fake, true, "7d");
+    try {
+      await settleWorkspaceCheck();
+      // Hold workspace check reads before inserting an archived agent whose workspace is not yet known.
+      const release = fake.holdWorkspaceLists();
+      fake.setAgentSilently(agent);
+      await act(async () => {
+        fake.pushUpsertTo(agent, (options) => options.filter?.includeArchived === true);
+        for (let index = 0; index < 8; index += 1) await Promise.resolve();
+      });
+      expect(mounted.current.byId.get("archived-both")?.archived).toBe("agent");
+      expect(mounted.current.byId.get("archived-both")?.workspaceArchiveState).toBe("unknown");
+      release();
+      await settleWorkspaceCheck();
+      expect(mounted.current.byId.get("archived-both")?.workspaceArchiveState).toBe("archived");
+      await act(async () => {
+        fake.upsertWorkspace(ws);
+        for (let index = 0; index < 4; index += 1) await Promise.resolve();
+      });
+      expect(mounted.current.byId.get("archived-both")?.workspaceArchiveState).toBeUndefined();
+      await act(async () => {
+        fake.removeWorkspace(ws.id);
+        for (let index = 0; index < 4; index += 1) await Promise.resolve();
+      });
+      expect(mounted.current.byId.get("archived-both")?.workspaceArchiveState).toBe("archived");
     } finally {
       mounted.unmount();
     }

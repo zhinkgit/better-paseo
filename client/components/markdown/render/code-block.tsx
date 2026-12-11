@@ -6,7 +6,7 @@ import { SyntaxHighlightBlock } from "../../syntax-highlight";
 import type { RenderContext } from "./context";
 import { FadeIn } from "../../../ui/fade-in";
 import { codeSurface } from "../../host-font-escape";
-import { codeLanguage, fenceClosed } from "./text";
+import { codeLanguage, fenceClosed, isTextFence } from "./text";
 import { MarkdownCodePreview } from "./code-preview";
 import { selectionColorProps } from "../../text-selection";
 
@@ -63,9 +63,9 @@ export function CodeBlock({
   const Frame = collapseCode && variant === "compact" ? FadeIn : View;
   return (
     <Frame style={styles.codeBlock}>
-      {lang.toLowerCase() === "mermaid" && closed ? (
+      {(lang.toLowerCase() === "mermaid" || (lang.toLowerCase() === "math" && token.text.trim() !== "")) && closed ? (
         <Markdown>{token.raw}</Markdown>
-      ) : ["", "md", "markdown", "text", "txt", "plaintext"].includes(lang.toLowerCase()) ? (
+      ) : isTextFence(lang) ? (
         <MarkdownCodePreview code={token.text} language={language} context={context} closed={closed}
           showLineNumbers={metrics.codeLineNumbersFrom > 0 && lines >= metrics.codeLineNumbersFrom} />
       ) : <SyntaxHighlightBlock

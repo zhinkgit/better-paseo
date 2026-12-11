@@ -1,4 +1,6 @@
+import type { PluginTimelineTransformResult } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginTimelineTransformerContribution } from "@getpaseo/plugin/client";
+import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { z } from "zod";
 import { contributeSettingsScreen } from "./client/settings-screen";
 import { PluginUpdateIndicator } from "./client/plugin-update-indicator";
@@ -14,7 +16,7 @@ import { installTimelineLevelControl } from "./client/timeline-level-control";
 import { loadMark } from "./client/debug/load-marks";
 import { scheduleLoadTraceDump } from "./client/debug/load-trace";
 import { transformCompaction, transformToolCallAt } from "./client/tools/transform";
-import { hostDropsItem } from "./client/tools/host-dropped";
+import { hostDropsItem, isSplitTodoCopy } from "./client/tools/host-dropped";
 import { standardFoldActive } from "./client/tools/standard-fold";
 import { transformNotification } from "./client/notice-transform";
 import { agentMessageSchema } from "./client/tools/agent-message";
@@ -54,9 +56,20 @@ export default function contribute(client: PluginClientContext) {
   // leaves the whole timeline to Paseo; the Tasks board does not depend on it.
   const followChat = (install: () => () => void) =>
     followPreference("chatEnabled", () => (getEnhancerPreferences().chatEnabled ? install() : () => {}));
+  // Each transformer reports the item it is handed, so the copies Paseo makes
+  // of one todo update leave no empty items behind (`isSplitTodoCopy`).
   const addChatTransformer = <ItemType extends PluginTimelineTransformerContribution["query"]["itemType"]>(
     contribution: PluginTimelineTransformerContribution<ItemType>,
-  ) => followChat(() => client.addTimelineTransformer(contribution));
+  ) => {
+    const transform = contribution.transform as (input: { item: AgentTimelineItem; phase: "streaming" | "complete" }) => PluginTimelineTransformResult | undefined;
+    return followChat(() => client.addTimelineTransformer({
+      ...contribution,
+      transform(input: { item: AgentTimelineItem; phase: "streaming" | "complete" }) {
+        if (isSplitTodoCopy(input.item)) return { items: [] };
+        return transform(input);
+      },
+    } as PluginTimelineTransformerContribution<ItemType>));
+  };
 
   // The embedded Inter faces are read from the daemon and installed on first
   // use by a reader who picks them (`ensureEmbeddedFonts`); unloading
@@ -84,7 +97,7 @@ export default function contribute(client: PluginClientContext) {
   // Standard folds successful edits into the assistant reply's work card
   // while the plugin draws that reply (`standardFoldActive`).
   const removeToolTransformer = followPreference(
-    (preferences) => `${preferences.timelineLevel}|${standardFoldActive(preferences)}|${preferences.passthroughAskQuestion}`,
+    (preferences) => `${preferences.timelineLevel}|${standardFoldActive(preferences)}|${preferences.passthroughAskQuestion}|${preferences.passThroughTools}`,
     () => addChatTransformer({
     id: "omp-enhanced-tool-call",
     query: { itemType: "tool_call" },
@@ -311,10 +324,9 @@ export default function contribute(client: PluginClientContext) {
   // Debug only: `/bp-perf on|off|reset|dump [label]` for hosts without a console.
   const removePerfCommand = client.addSlashCommand(perfSlashCommand);
 
-  // General → Agent steps from the chat: a composer pill per agent, up before
-  // its chat opens, and `/bp-timeline` for any agent.
+  // General → Agent steps from the chat: a composer pill per agent (seeded once
+  // on web, lazy on native from timeline rows), and `/bp-timeline` for any agent.
   const removeTimelineLevelControl = installTimelineLevelControl(client);
-
   // The Tasks board: a screen, its sidebar entry and a Command Center item;
   // its options are the Tasks half of the settings page (docs/tasks-board.md).
   const removeTasks = contributeTasks(client);

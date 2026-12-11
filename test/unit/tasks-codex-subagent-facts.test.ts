@@ -236,6 +236,111 @@ describe("Codex thread reader", () => {
     expect(child.signalCode).toBe("SIGTERM");
   });
 
+  it("uses the terminate hook (SIGTERM then SIGKILL) when a stuck app-server ignores both stdin EOF and SIGTERM", async () => {
+    vi.useFakeTimers();
+    const server = fakeAppServer({}, { silent: true, exitOnEof: false });
+    const terminated: Array<{ pid: number | undefined; signal: NodeJS.Signals }> = [];
+    const reader = createCodexThreadReader({
+      spawn: server.spawn,
+      terminate: (child, signal) => {
+        terminated.push({ pid: child.pid, signal });
+        if (signal === "SIGKILL") {
+          Object.assign(child, { exitCode: null, signalCode: "SIGKILL" });
+          child.emit("exit", null, "SIGKILL");
+        }
+      },
+      startTimeoutMs: 500,
+      stopGraceMs: 100,
+    });
+    const read = reader.read(LAUNCH, "a");
+    const failed = expect(read).rejects.toThrow("did not answer initialize within 500 ms");
+    await vi.advanceTimersByTimeAsync(500);
+    await failed;
+    const child = server.children[0]!;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(terminated).toEqual([{ pid: child.pid, signal: "SIGTERM" }]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(terminated).toEqual([
+      { pid: child.pid, signal: "SIGTERM" },
+      { pid: child.pid, signal: "SIGKILL" },
+    ]);
+    expect(child.signalCode).toBe("SIGKILL");
+  });
+
+  it("routes default spawn and termination through Paseo's plugin server process contract (#106)", async () => {
+    // Verify the default reader passes bare commands, .cmd shims, native .exe paths, and spaced args
+    // through @getpaseo/plugin/server's spawnProcess + terminateProcess rather than bare child_process.spawn.
+    vi.resetModules();
+    const spawnProcessMock = vi.fn();
+    const terminateProcessMock = vi.fn(async () => {});
+    vi.doMock("@getpaseo/plugin/server", () => ({
+      spawnProcess: spawnProcessMock,
+      terminateProcess: terminateProcessMock,
+    }));
+    try {
+      // Dynamic import is required here to exercise the mocked @getpaseo/plugin/server module boundary.
+      const { createCodexThreadReader: createReader } = await import("../../server/tasks/codex-thread-reader");
+      const fake = fakeAppServer({ t1: { model: "gpt-6.2-sol", reasoningEffort: "high" } }, { exitOnEof: false });
+      spawnProcessMock.mockImplementation((command: string, args: string[], options: { env?: Record<string, string> }) => {
+        return fake.spawn(command, args, options.env ?? {});
+      });
+      vi.useFakeTimers();
+      const reader = createReader({ idleMs: 100, stopGraceMs: 50, platform: "win32" });
+      const bareLaunch: CodexLaunch = {
+        command: "codex",
+        args: ["app-server"],
+        env: { PATH: "C:\\Users\\dev\\AppData\\Roaming\\npm" },
+        key: "win-bare",
+      };
+      const cmdLaunch: CodexLaunch = {
+        command: "C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd",
+        args: ["--profile", "my work", "app-server"],
+        env: { PATH: "C:\\Users\\dev\\AppData\\Roaming\\npm" },
+        key: "win-cmd",
+      };
+      const exeLaunch: CodexLaunch = {
+        command: "C:\\Program Files\\Codex\\codex.exe",
+        args: ["app-server"],
+        env: { PATH: "C:\\Program Files\\Codex" },
+        key: "win-exe",
+      };
+      await expect(reader.read(bareLaunch, "t1")).resolves.toEqual({ model: "gpt-6.2-sol", reasoningEffort: "high" });
+      await expect(reader.read(cmdLaunch, "t1")).resolves.toEqual({ model: "gpt-6.2-sol", reasoningEffort: "high" });
+      await expect(reader.read(exeLaunch, "t1")).resolves.toEqual({ model: "gpt-6.2-sol", reasoningEffort: "high" });
+      expect(spawnProcessMock).toHaveBeenNthCalledWith(
+        1,
+        "codex",
+        ["app-server"],
+        { env: bareLaunch.env, stdio: "pipe", windowsHide: true },
+      );
+      expect(spawnProcessMock).toHaveBeenNthCalledWith(
+        2,
+        "C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd",
+        ["--profile", "my work", "app-server"],
+        { env: cmdLaunch.env, stdio: "pipe", windowsHide: true },
+      );
+      expect(spawnProcessMock).toHaveBeenNthCalledWith(
+        3,
+        "C:\\Program Files\\Codex\\codex.exe",
+        ["app-server"],
+        { env: exeLaunch.env, stdio: "pipe", windowsHide: true },
+      );
+      // After idle + stopGraceMs, children that ignore stdin EOF are stopped via terminateProcess (once on win32, no duplicate SIGKILL timer).
+      await vi.advanceTimersByTimeAsync(250);
+      expect(terminateProcessMock).toHaveBeenCalledTimes(3);
+      expect(terminateProcessMock).toHaveBeenCalledWith(fake.children[0], "SIGTERM");
+      expect(terminateProcessMock).toHaveBeenCalledWith(fake.children[1], "SIGTERM");
+      expect(terminateProcessMock).toHaveBeenCalledWith(fake.children[2], "SIGTERM");
+      for (const child of fake.children) {
+        Object.assign(child, { exitCode: 0 });
+        child.emit("exit", 0, null);
+      }
+      await reader.close();
+    } finally {
+      vi.doUnmock("@getpaseo/plugin/server");
+      vi.resetModules();
+    }
+  });
   it("hands a freed slot to the waiting read, so a read arriving meanwhile cannot go over the limit", async () => {
     const server = fakeAppServer({ a: { model: "m" }, b: { model: "m" }, c: { model: "m" } }, { hold: true });
     const reader = createCodexThreadReader({ spawn: server.spawn, maxInFlight: 1 });
@@ -633,6 +738,28 @@ describe("Codex facts through the host's API", () => {
 });
 
 describe("provider subagent watch with Codex facts", () => {
+  it("waits for facts on the first list even if earlier board reads found only an unfinished replay", async () => {
+    let now = BASE;
+    const reader = fakeReader();
+    const { facts } = codexFacts(reader);
+    const settle = vi.spyOn(facts, "settle");
+    const paseo = { observeEvents: () => ({ ready: Promise.resolve({}), subscribe: () => () => {} }) } as unknown as PaseoApi;
+    const agent = { id: "parent", capabilities: { supportsStreaming: true } };
+    const daemon: SeedDaemon = {
+      fetchAgents: async () => ({ entries: [{ agent }] }),
+      fetchAgent: async () => ({ agent }),
+      listProviderSubagents: async () => ({ subagents: [descriptor("child", { status: "completed" })] }),
+      close: async () => {},
+    };
+    const watch = createSubagentWatch(createSubagentRegistry(() => now, facts), async () => daemon, () => now);
+    watch.loaded(paseo, agent.id);
+    expect((await watch.read(paseo)).subagents).toEqual([]);
+    expect(settle).not.toHaveBeenCalled();
+    now += 4_000;
+    expect((await watch.read(paseo)).subagents?.[0]?.subtitle).toBe("Codex subagent · gpt-6.2-sol · medium");
+    expect(settle).toHaveBeenCalledExactlyOnceWith(1_500);
+  });
+
   it("answers a board's first request with the seed's Codex lines once read", async () => {
     const reader = fakeReader();
     const { facts } = codexFacts(reader);
@@ -640,6 +767,7 @@ describe("provider subagent watch with Codex facts", () => {
     const paseo = { observeEvents } as unknown as PaseoApi;
     const daemon: SeedDaemon = {
       fetchAgents: async () => ({ entries: [{ agent: { id: "parent", capabilities: { supportsStreaming: true } } }], pageInfo: { nextCursor: null } }),
+      fetchAgent: async () => null,
       listProviderSubagents: async () => ({ subagents: [descriptor("child", { status: "completed" })] }),
       close: async () => {},
     };
@@ -656,6 +784,7 @@ describe("provider subagent watch with Codex facts", () => {
     const paseo = { observeEvents: () => ({ subscriptionId: "events", ready: Promise.resolve({}), subscribe: () => () => {}, release: async () => {} }) } as unknown as PaseoApi;
     const daemon: SeedDaemon = {
       fetchAgents: async () => ({ entries: [{ agent: { id: "parent", capabilities: { supportsStreaming: true } } }], pageInfo: { nextCursor: null } }),
+      fetchAgent: async () => null,
       listProviderSubagents: async () => ({ subagents: [descriptor("child")] }),
       close: async () => {},
     };

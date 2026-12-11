@@ -5,55 +5,26 @@ import type { Token, Tokens } from "../../../vendor/marked";
 import { openLink } from "../../open-link";
 import { PathText } from "../../../ui/path-text";
 import { useFilePreview } from "../../../details/file-preview";
-import { CHAR_RATIO_DIGIT, CHAR_RATIO_MONO, CODE_CHIP_PADDING } from "./styles";
+import { CHAR_RATIO_DIGIT, CHAR_RATIO_MONO, CODE_CHIP_PADDING, MENTION_CHIP_PADDING } from "./styles";
 import type { RenderContext } from "./context";
 import { codeSurface } from "../../host-font-escape";
 import { decodeEntities, isPathLike, softBreaks } from "./text";
+import { inlineText } from "./inline-text";
 import { localPath } from "./local-path";
 import { LocalLink, labelled } from "./local-link";
 import { ProseSpan } from "../../../ui/prose-text";
+import { useCopy } from "../../../ui/use-copy";
 import { citationLabel, codexPath, type CodexToken } from "../codex";
+import { mentionLabel, normalizeMentionInlineBreaks, type MentionToken } from "../mention";
 import { InlineFollowup } from "./codex-cards";
 import { parseWebLink } from "../../../tools/web-link";
 import { publicHost } from "../../../../shared/public-host";
 import { InlineFavicon } from "../../inline-favicon";
 
-import { LINK_HREF_ATTRIBUTE, LINK_PANE_ATTRIBUTE } from "../../link-card";
+import { LINK_HREF_ATTRIBUTE, LINK_PANE_ATTRIBUTE } from "../../link-card-model";
 import { dashKey, ensureLinkHoverStyle, linkHoverProps } from "./link-hover";
 
-/** The visible text of an inline run, for measuring and summaries. */
-export function inlineText(tokens: readonly Token[] | undefined, literalCodex = false): string {
-  if (!tokens) return "";
-  let out = "";
-  for (const token of tokens) {
-    switch (token.type) {
-      case "codex":
-        out += literalCodex ? token.raw : citationLabel(token as unknown as CodexToken);
-        break;
-      case "text":
-        out += token.tokens ? inlineText(token.tokens, literalCodex) : softBreaks(decodeEntities(token.text));
-        break;
-      case "escape":
-      case "codespan":
-        out += token.text;
-        break;
-      case "br":
-        out += "\n";
-        break;
-      case "html":
-        out += token.raw;
-        break;
-      case "image":
-        out += token.text;
-        break;
-      default: {
-        const children = (token as Tokens.Generic).tokens;
-        out += children ? inlineText(children, literalCodex) : (token.raw ?? "");
-      }
-    }
-  }
-  return out;
-}
+export { inlineText } from "./inline-text";
 
 /**
  * Inline runs as `ProseSpan`s (nested `Text` off iOS). Every node is
@@ -67,12 +38,14 @@ export function renderInline(
   /** Inside a heading or `strong`: a code span keeps the bold weight. */
   inBold = false,
 ): React.ReactNode[] {
-  if (!tokens) return [];
+  const runs = normalizeMentionInlineBreaks(tokens);
+  if (!runs) return [];
   const { styles } = context;
   const codeStyle = inBold ? styles.codeSpanBold : styles.codeSpan;
+  const mentionStyle = inBold ? styles.mentionBold : styles.mention;
   const out: React.ReactNode[] = [];
 
-  tokens.forEach((token, index) => {
+  runs.forEach((token, index) => {
     const key = `${keyPrefix}i${index}`;
     switch (token.type) {
       case "codex": {
@@ -93,7 +66,17 @@ export function renderInline(
         }
         const path = citation.target === "name" ? null : codexPath(citation.attrs.path!);
         if (path === null || context.disableLocalFileLinks) { out.push(<ProseSpan key={key} style={chip}>{label}</ProseSpan>); return; }
-        out.push(<LocalLink key={key} path={path} context={context}><ProseSpan style={chip}>{label}</ProseSpan></LocalLink>);
+        out.push(<LocalLink key={key} path={path} label={label} context={context}><ProseSpan style={chip}>{label}</ProseSpan></LocalLink>);
+        return;
+      }
+      case "mention": {
+        const label = mentionLabel(token as unknown as MentionToken);
+        const spacing = inlineMentionSpacing(runs[index - 1], runs[index + 1], context.metrics.bodySize);
+        out.push(
+          <ProseSpan key={key} selectable style={spacing ? [mentionStyle, spacing] : mentionStyle}>
+            {context.renderText ? context.renderText(label) : label}
+          </ProseSpan>,
+        );
         return;
       }
       case "text":
@@ -114,13 +97,14 @@ export function renderInline(
         // HTML is shown as the source the author wrote, never interpreted.
         out.push(context.renderText ? context.renderText(token.raw) : token.raw);
         return;
-      case "codespan":
+      case "codespan": {
         if (!context.disableLocalFileLinks && isPathLike(token.text)) {
+          const pathStyle: TextStyle = { ...codeStyle, color: context.tokens.codePath, fontWeight: "700" };
           if (context.renderText) {
-            out.push(<LocalLink key={key} path={token.text} context={context}><ProseSpan style={codeStyle}>{context.renderText(token.text)}</ProseSpan></LocalLink>);
+            out.push(<LocalLink key={key} path={token.text} context={context}><ProseSpan style={pathStyle}>{context.renderText(token.text)}</ProseSpan></LocalLink>);
             return;
           }
-          out.push(<CodePath key={key} path={token.text} context={context} style={codeStyle} />);
+          out.push(<CodePath key={key} path={token.text} context={context} style={pathStyle} />);
           return;
         }
         out.push(
@@ -129,6 +113,7 @@ export function renderInline(
           </ProseSpan>,
         );
         return;
+      }
       case "strong":
         out.push(
           <ProseSpan key={key} selectable style={styles.strong}>
@@ -151,8 +136,10 @@ export function renderInline(
         );
         return;
       case "link": {
-        const children = renderInline(token.tokens, context, key, inBold);
+        // A code path in a link's label must not replace its destination on hover.
+        const children = renderInline(token.tokens, { ...context, links: undefined }, key, inBold);
         const local = localPath(token.href);
+        const spacing = inlineLinkSpacing(runs[index - 1], runs[index + 1], context.metrics.bodySize);
         out.push(
           local !== null ? (
             context.disableLocalFileLinks ? (
@@ -160,12 +147,12 @@ export function renderInline(
                 {children}
               </ProseSpan>
             ) : (
-              <LocalLink key={key} path={local} context={context}>
+              <LocalLink key={key} path={local} label={inlineText(token.tokens, context.literalCodex)} context={context} spacing={spacing}>
                 {children}
               </LocalLink>
             )
           ) : (
-            renderLink(token.href, children, context, key)
+            <WebLink key={key} href={token.href} context={context} spacing={spacing}>{children}</WebLink>
           ),
         );
         return;
@@ -188,13 +175,13 @@ export function renderInline(
             return;
           }
           out.push(
-            <LocalLink key={key} path={local} context={context}>
+            <LocalLink key={key} path={local} label={label} context={context}>
               {label}
             </LocalLink>,
           );
           return;
         }
-        out.push(renderLink(token.href, [label], context, key));
+        out.push(<WebLink key={key} href={token.href} context={context}>{[label]}</WebLink>);
         return;
       }
       default:
@@ -208,16 +195,20 @@ export function renderInline(
 function CodePath({ path, context, style }: { path: string; context: RenderContext; style: TextStyle }) {
   const preview = useFilePreview(context);
   return <PathText path={path} tokens={context.tokens} verbatim inline
-    onReveal={context.onRevealPath} onOpen={preview ?? undefined} style={style} />;
+    linkCardPane={context.links?.pane} onReveal={context.onRevealPath} onOpen={preview ?? undefined} style={style} />;
 }
 
-function renderLink(
-  href: string,
-  children: React.ReactNode[],
-  context: RenderContext,
-  key: string,
-): React.ReactNode {
-  return <WebLink key={key} href={href} context={context}>{children}</WebLink>;
+function inlineLinkSpacing(before: Token | undefined, after: Token | undefined, bodySize: number): TextStyle | undefined {
+  if (Platform.OS !== "web") return;
+  const left = before && /[\p{L}\p{N}\p{P}]$/u.test(before.raw.slice(-2));
+  const right = after && /^[\p{L}\p{N}\p{P}]/u.test(after.raw.slice(0, 2)) && after.type !== "br" && after.type !== "link";
+  if (left || right) return { marginLeft: left ? bodySize / 4 : 0, marginRight: right ? bodySize / 4 : 0 };
+}
+function inlineMentionSpacing(before: Token | undefined, after: Token | undefined, bodySize: number): TextStyle | undefined {
+  if (Platform.OS !== "web") return;
+  const left = before && (before.type === "mention" || /[\p{L}\p{N}\p{P}]$/u.test(before.raw.slice(-2)));
+  const right = after && after.type !== "br" && (after.type === "mention" || /^[\p{L}\p{N}\p{P}]/u.test(after.raw.slice(0, 2)));
+  if (left || right) return { marginLeft: left ? Math.round(bodySize / 4) : 0, marginRight: right ? Math.round(bodySize / 4) : 0 };
 }
 
 /** The favicon's edge for body text: a little under the font size, as Codex sets it. */
@@ -240,8 +231,11 @@ const PRESSED: TextStyle = { opacity: 0.6 };
  * so it keeps the label alone there; its native prose places the favicon
  * itself (`native-prose-source.ts`).
  */
-function WebLink({ href, context, children }: { href: string; context: RenderContext; children: React.ReactNode[] }) {
+function WebLink({ href, context, children, spacing }: {
+  href: string; context: RenderContext; children: React.ReactNode[]; spacing?: TextStyle;
+}) {
   const [pressed, setPressed] = useState(false);
+  const { copy } = useCopy();
   const lookup = context.links?.favicon ?? null;
   const isWeb = Platform.OS === "web";
   if (isWeb) ensureLinkHoverStyle(context.tokens.link);
@@ -267,8 +261,14 @@ function WebLink({ href, context, children }: { href: string; context: RenderCon
           [LINK_HREF_ATTRIBUTE.slice("data-".length)]: href,
           [LINK_PANE_ATTRIBUTE.slice("data-".length)]: context.links.pane,
         } : { ...linkHoverProps.dataSet, bcdash: dashKey(context.tokens.link) } }
-        : { onPressIn: () => setPressed(true), onPressOut: () => setPressed(false) })}
-      style={pressed ? [context.styles.link, PRESSED] : context.styles.link}
+        : {
+          onLongPress: () => void copy(href, { feedback: "toast", label: "Copy link" }),
+          onPressIn: () => setPressed(true),
+          onPressOut: () => setPressed(false),
+        })}
+      style={spacing
+        ? [context.styles.link, spacing]
+        : pressed ? [context.styles.link, PRESSED] : context.styles.link}
     >
       {favicon ? [favicon, labelled(children, isWeb)] : labelled(children, isWeb)}
     </ProseSpan>
@@ -311,6 +311,9 @@ export function inlineWidth(tokens: readonly Token[] | undefined, size: number, 
         break;
       case "codespan":
         width += textWidth(token.text, size, CHAR_RATIO_MONO) + CODE_CHIP_PADDING * 2;
+        break;
+      case "mention":
+        width += textWidth(mentionLabel(token as unknown as MentionToken), size, ratio) + MENTION_CHIP_PADDING * 2;
         break;
       case "escape":
       case "image":

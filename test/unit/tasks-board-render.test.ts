@@ -162,6 +162,7 @@ import { TasksBoardScreen } from "../../client/tasks/board/board-screen";
 import { CardCell, RollingCount, RollingTotal, SlashMark, WindowSegments } from "../../client/tasks/board/board-parts";
 import { createLaneMotionStore, LaneMotionLayer, LaneMotionProvider } from "../../client/tasks/board/lane-motion";
 import { TasksSidebarEntry } from "../../client/tasks/board/sidebar-entry";
+import { setHostsApiForTests } from "../../client/tasks/board/all-hosts";
 import { contributeTasks } from "../../client/tasks/contribute";
 import { boardClearCount, consumeBoardOpen, encodeBoardParams, lastBoardParams, rememberBoardParams, rememberBoardRoute, rememberCollapsed, rememberLane, rememberedCollapsed, requestBoardClear, requestBoardOpen, resetBoardSessions, EMPTY_PARAMS, type BoardParams } from "../../client/tasks/board/params";
 import { TabletToolbar } from "../../client/tasks/board/tablet-toolbar";
@@ -178,7 +179,7 @@ import { hoverFill } from "../../client/tasks/hover-fill";
 import { deviceTasksStore } from "../../client/tasks/device-preferences";
 import { DEFAULT_TASKS_SETTINGS as STOCK_SETTINGS } from "../../shared/tasks-settings";
 import { resetTasksEnabled, setTasksSettingsOpener } from "../../client/tasks/board/enabled";
-import { createFakePaseo, makeAgent } from "./helpers/fake-paseo";
+import { createFakePaseo, makeAgent, makeWorkspace } from "./helpers/fake-paseo";
 import { asExitPlan } from "./helpers/plan-request";
 import { TitleLoading } from "../../client/tasks/cards/title-loading";
 import { titleGenerationSettingsSchema, type TitleUpdateState } from "../../shared/title-generation";
@@ -189,6 +190,7 @@ import { APP_SETTINGS_KEY, resetHostAppearanceForTests, setNativeSettingsReaderF
 const DEFAULT_TASKS_SETTINGS = { ...STOCK_SETTINGS, enabled: true, board: { ...STOCK_SETTINGS.board, showArchived: false } };
 import { resetEnhancerPreferences, updateEnhancerPreferences } from "../../client/preferences";
 import { questionDialogStore } from "../../client/tasks/actions/question-dialog";
+import { SidebarFileBleed } from "../../client/details/file-preview";
 
 // The bars are memoized: a rendered instance's type is the component inside the memo.
 const DesktopFilterBar = (DesktopFilterBarMemo as unknown as { type: React.ComponentType }).type;
@@ -363,7 +365,7 @@ function pressable(label: string): ReactTestInstance {
 }
 
 function menuOption(label: string): ReactTestInstance {
-  return renderer!.root.find((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem" && textOf(node).startsWith(label));
+  return renderer!.root.find((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem") && textOf(node).startsWith(label));
 }
 
 function toggleSidebarControl() {
@@ -417,8 +419,9 @@ function renderFocusBoard() {
     },
   }); });
   layOut(2000);
-  const focus = (id?: string) => {
-    const node = { inBoard: true, getAttribute: (name: string) => name === "data-bctaskcard" ? id ?? null : null };
+  // `host`: the focused card's `data-bctaskhost`, another host's id; the board's own card writes "".
+  const focus = (id?: string, host = "") => {
+    const node = { inBoard: true, getAttribute: (name: string) => name === "data-bctaskcard" ? id ?? null : name === "data-bctaskhost" && id ? host : null };
     act(() => {
       board().props.onBlur();
       doc.activeElement = node;
@@ -1206,7 +1209,7 @@ describe("Tasks search coverage and centred toolbar", () => {
     act(() => { renderer = TestRenderer.create(screen(false)); });
     layOut(2400);
     for (const [id, key] of [
-      ["empty-lanes-toggle", "E"], ["subtasks-toggle", "S"], ["archived-lane-toggle", "A"],
+      ["empty-lanes-toggle", "E"], ["subtasks-toggle", "⇧S"], ["archived-lane-toggle", "⇧A"],
       ["sidebar-switch", "]"],
     ] as const) {
       expect(hostsById(id)[0]!.props.dataSet.bctip.endsWith(`(${key})`)).toBe(true);
@@ -1238,13 +1241,17 @@ describe("Tasks search coverage and centred toolbar", () => {
       expect(selected("sidebar-switch")).toBe(initialSidebar);
       browser.key(",");
       expect(openSettings).toHaveBeenCalledTimes(1);
-      for (const [key, id] of [["s", "subtasks-toggle"], ["a", "archived-lane-toggle"]] as const) {
+      for (const [key, id, shiftKey] of [["S", "subtasks-toggle", true], ["A", "archived-lane-toggle", true]] as const) {
         const initial = checked(id);
-        await act(async () => { browser.key(key); });
+        await act(async () => { browser.key(key, false, { shiftKey }); });
         expect(checked(id)).toBe(!initial);
-        await act(async () => { browser.key(key); });
+        await act(async () => { browser.key(key, false, { shiftKey }); });
         expect(checked(id)).toBe(initial);
       }
+      // S and A alone are the card's Stop and Archive: with no card in hand they switch nothing.
+      const switches = [checked("subtasks-toggle"), checked("archived-lane-toggle")];
+      await act(async () => { browser.key("s"); browser.key("a"); });
+      expect([checked("subtasks-toggle"), checked("archived-lane-toggle")]).toEqual(switches);
       const groups = deviceTasksStore().snapshot().values?.showEmptyGroups;
       await act(async () => { browser.key("g"); });
       expect(deviceTasksStore().snapshot().values?.showEmptyGroups).toBe(!groups);
@@ -1271,16 +1278,16 @@ describe("Tasks search coverage and centred toolbar", () => {
     try {
       const state = () => [...["sidebar-switch", "subtasks-toggle", "archived-lane-toggle"].map((id) => hostsById(id)[0]!.props.accessibilityState), deviceTasksStore().snapshot().values?.showEmptyGroups];
       const initial = state();
-      for (const key of ["]", ",", "e", "s", "a", "g"]) {
+      for (const [key, shiftKey] of [["]", false], [",", false], ["e", false], ["S", true], ["A", true], ["g", false]] as const) {
         for (const active of [{ tagName: "INPUT", inBoard: true }, { tagName: "TEXTAREA", inBoard: true }, { isContentEditable: true, inBoard: true }, { inBoard: false }]) {
           browser.doc.activeElement = active;
-          expect(browser.key(key).preventDefault).not.toHaveBeenCalled();
+          expect(browser.key(key, false, { shiftKey }).preventDefault).not.toHaveBeenCalled();
         }
         browser.doc.activeElement = browser.root;
-        for (const options of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { shiftKey: true }, { isComposing: true }]) {
-          expect(browser.key(key, false, options).preventDefault).not.toHaveBeenCalled();
+        for (const options of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { shiftKey: !shiftKey }, { isComposing: true }]) {
+          expect(browser.key(key, false, { shiftKey, ...options }).preventDefault).not.toHaveBeenCalled();
         }
-        browser.key(key, false, { repeat: true });
+        browser.key(key, false, { shiftKey, repeat: true });
       }
       expect(state()).toEqual(initial);
       expect(openSettings).not.toHaveBeenCalled();
@@ -1573,7 +1580,7 @@ describe("F1: Web switch Space activation", () => {
     act(() => { renderer = TestRenderer.create(screen(false)); });
     layOut(1600);
     act(() => hostsById("tablet-view")[0]!.props.onPress());
-    const switches = renderer!.root.findAll((node) => typeof node.type === "string" && node.props.accessibilityRole === "menuitem" && node.props.accessibilityState?.checked !== undefined);
+    const switches = renderer!.root.findAll((node) => typeof node.type === "string" && String(node.props.accessibilityRole).startsWith("menuitem") && node.props.accessibilityState?.checked !== undefined);
     expect(switches.length).toBeGreaterThan(1);
     for (const toggle of switches) for (const prop of ["onKeyDown", "onKeyUp", "onBlur"]) expect(toggle.props).not.toHaveProperty(prop);
   });
@@ -1971,7 +1978,7 @@ describe("Tasks board, desktop", () => {
     // A lane width the user switched to: every expanded lane eases there.
     const button = () => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityLabel).startsWith("Lanes · "))[0]!;
     act(() => button().props.onPress());
-    const wide = renderer!.root.find((node) => node.props.testID === "lane-width-menu").findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem")[2]!;
+    const wide = renderer!.root.find((node) => node.props.testID === "lane-width-menu").findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem"))[2]!;
     await act(async () => wide.props.onPress());
     expect(clip("running")).toEqual({ easing: share });
     expect(clip("done")).toEqual({ easing: share });
@@ -2219,10 +2226,14 @@ describe("Tasks board, desktop", () => {
     const filters = StyleSheet.flatten(hostsById("filter-bar")[0]!.props.style);
     expect(sidebar).toMatchObject(sidebarSurface("#ffffff", false));
     expect(sidebar.borderLeftWidth ?? 0).toBe(0);
-    expect(sidebar.paddingLeft).toBe(6);
+    expect(sidebar.paddingLeft).toBe(12);
     expect(sidebar.paddingRight + sidebar.right).toBe(filters.paddingRight);
-    expect(sidebar.width - sidebar.paddingLeft - sidebar.paddingRight).toBe(370);
+    expect(sidebar.width - sidebar.paddingLeft - sidebar.paddingRight).toBe(364);
+    expect(sidebar.right).toBe(0);
     expect(lanesScroll().props.contentContainerStyle.width).toBe(2000 - 380 - 12);
+    // A file opened from the details reaches over both insets, edge to edge with the column.
+    const bleed = renderer!.root.findAllByType(SidebarFileBleed)[0]!;
+    expect(bleed.props.insets).toEqual({ left: sidebar.paddingLeft, right: sidebar.paddingRight });
   });
 
   it.each([900, 1600])("moves the complete desktop sidebar with its layout slot at %i pt", (viewport) => {
@@ -2258,7 +2269,8 @@ describe("Tasks board, desktop", () => {
       const reserved = Number(liveNumber(slot.width));
       const shift = Number(liveNumber(surface.transform[0].translateX));
       // Its background, border/shadow, handle and bottom share one fixed-size moving ancestor.
-      expect(surface).toMatchObject({ width: 380, top: 0, bottom: 0, paddingTop: 4, paddingBottom: 12, opacity: 1 });
+      expect(surface).toMatchObject({ width: 392, right: 0, top: 0, bottom: 0, paddingTop: 4, paddingBottom: 12, opacity: 1 });
+      expect(surface.width - surface.paddingLeft - surface.paddingRight).toBe(364);
       expect(surface.boxShadow).toBeTruthy();
       expect(reserved).toBeCloseTo(392 * fraction);
       expect(shift).toBeCloseTo(392 * (1 - fraction));
@@ -2572,7 +2584,7 @@ describe("Tasks board, desktop", () => {
         if (sidebar().props.children !== content) redraws++;
       }
       expect(redraws).toBe(0);
-      expect(StyleSheet.flatten(hostsById("sidebar-inline")[0]!.props.style).width).toBe(430);
+      expect(StyleSheet.flatten(hostsById("sidebar-inline")[0]!.props.style).width).toBe(442);
       expect(laneWidths()).toEqual(originalWidths);
       act(() => listeners.get("pointerup")!({ pageX: 950, clientY: 200 }));
       expect(readSidebarPreference().width).toBe(430);
@@ -2616,7 +2628,7 @@ describe("Tasks board, desktop", () => {
     try {
       act(() => { renderer = TestRenderer.create(screen(false), { createNodeMock }); });
       layOut(1600);
-      const drawnWidth = () => StyleSheet.flatten(hostsById("sidebar-inline")[0]!.props.style).width;
+      const drawnWidth = () => StyleSheet.flatten(hostsById("sidebar-inline")[0]!.props.style).width - 12;
       const row = () => renderer!.root.find((node) => typeof node.type === "string" && node.props.horizontal === true);
       expect(drawnWidth()).toBe(380);
       expect(row().props.scrollEnabled).toBe(false);
@@ -2633,7 +2645,7 @@ describe("Tasks board, desktop", () => {
       for (let delta = 1; delta <= 40; delta++) frame(1000 - delta);
       expect(setAttribute).toHaveBeenCalledWith("data-bcresizing", "");
       // Every frame reached the page; the board drew the first one only, the lanes' view holding.
-      expect(nodes.get("sidebar-inline")!.style.width).toBe("420px");
+      expect(nodes.get("sidebar-inline")!.style.width).toBe("432px");
       expect(nodes.get("sidebar-slot")!.style.width).toBe("432px");
       expect([...drawn]).toEqual([381]);
       expect(row().props.scrollEnabled).toBe(false);
@@ -2645,7 +2657,7 @@ describe("Tasks board, desktop", () => {
       const before = drawn.size;
       for (let delta = 1; delta <= 10; delta++) frame(pageX - 1);
       expect(drawn.size).toBe(before);
-      expect(nodes.get("sidebar-inline")!.style.width).toBe(`${380 + 1000 - pageX}px`);
+      expect(nodes.get("sidebar-inline")!.style.width).toBe(`${392 + 1000 - pageX}px`);
       act(() => listeners.get("pointerup")!({ pageX, clientY: 200 }));
       expect(removeAttribute).toHaveBeenCalledWith("data-bcresizing");
       expect(drawnWidth()).toBe(380 + 1000 - pageX);
@@ -4048,9 +4060,9 @@ describe("Tasks board, desktop", () => {
     act(() => { renderer = TestRenderer.create(screen(false)); });
     layOut(900);
     toggleSidebarControl();
-    expect(StyleSheet.flatten(hostsById("sidebar-floating")[0]!.props.style).width).toBe(380);
-    expect(StyleSheet.flatten(hostsById("sidebar-floating")[0]!.props.style).right).toBe(12);
-    expect(StyleSheet.flatten(hostsById("sidebar-floating")[0]!.props.style).paddingLeft).toBe(6);
+    expect(StyleSheet.flatten(hostsById("sidebar-floating")[0]!.props.style).width).toBe(392);
+    expect(StyleSheet.flatten(hostsById("sidebar-floating")[0]!.props.style).right).toBe(0);
+    expect(StyleSheet.flatten(hostsById("sidebar-floating")[0]!.props.style).paddingLeft).toBe(12);
     expect(hostsById("sidebar-resize")).toHaveLength(1);
     expect(hostsById("floating-sidebar-resize")).toHaveLength(0);
   });
@@ -4081,7 +4093,7 @@ describe("Tasks board, desktop", () => {
       };
       select();
       const panel = () => hostsById("sidebar-floating")[0]!;
-      const width = () => StyleSheet.flatten(panel().props.style).width;
+      const width = () => StyleSheet.flatten(panel().props.style).width - 12;
       const laneWidths = () => LANE_ORDER.map((id) => StyleSheet.flatten(hostsById(`lane-surface-${id}`)[0]!.props.style).width);
       const originalWidths = laneWidths();
       expect(width()).toBe(380);
@@ -4506,6 +4518,81 @@ describe("Tasks board, desktop", () => {
     }
   });
 
+  it("acts on nothing for a focused card whose task is gone from its host, though the board's own task has its id", () => {
+    try {
+      const { focus, key } = renderFocusBoard();
+      // The focused node still names another host's task: the board now draws the board's own task under that id.
+      focus("sample-done", "studio");
+      key(" ");
+      expect(cards().some((card) => card.props.current)).toBe(false);
+      key("Enter");
+      expect(openAgent).not.toHaveBeenCalled();
+      // The board's own card under focus opens as before.
+      focus("sample-done");
+      key("Enter");
+      expect(openAgent.mock.calls).toEqual([[{ agentId: "sample-done" }]]);
+    } finally {
+      act(() => renderer?.unmount());
+      renderer = undefined;
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not hand a menu letter to a node drawn for another host's task under the card's id", () => {
+    try {
+      const browser = renderFocusBoard();
+      const dispatchEvent = vi.fn();
+      // The node under the id still carries another host's task: its menu would act on that task, not the board's own.
+      const node = { inBoard: true, dispatchEvent, getBoundingClientRect: () => ({ left: 80, top: 120 }), getAttribute: (name: string) => (name === "data-bctaskhost" ? "studio" : null) };
+      Object.assign(browser.doc, { getElementById: vi.fn(() => node) });
+      vi.stubGlobal("MouseEvent", class {
+        constructor(public type: string, init: object) { Object.assign(this, init); }
+      });
+      browser.key("j");
+      browser.key("u");
+      expect(dispatchEvent).not.toHaveBeenCalled();
+    } finally {
+      act(() => renderer?.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["selected", "virtual", "dom"])("hands the %s card each of its menu's letters, with no menu open", (mode) => {
+    try {
+      const browser = renderFocusBoard();
+      const dispatchEvent = vi.fn();
+      const node = { inBoard: true, dispatchEvent, getBoundingClientRect: () => ({ left: 80, top: 120 }) };
+      const lookup = vi.fn(() => node);
+      Object.assign(browser.doc, { getElementById: lookup });
+      vi.stubGlobal("MouseEvent", class {
+        constructor(public type: string, init: object) { Object.assign(this, init); }
+      });
+      // The board owns its keys while focus is in it: an open details panel in another pane yields R, W, F.
+      expect(browser.board().props.dataSet).toMatchObject({ bckeyowner: "tasks-board" });
+      // No card in hand: the letters are left to the page.
+      expect(browser.key("u").preventDefault).not.toHaveBeenCalled();
+      const selected = cards().find((card) => card.props.card.id === "sample-running")!;
+      if (mode === "selected") act(() => selected.props.onSelect(selected.props.card));
+      if (mode === "virtual") browser.key("j");
+      if (mode === "dom") browser.focus("sample-done");
+      const id = mode === "selected" ? selected.props.card.id : mode === "dom" ? "sample-done" : cards().find((card) => card.props.focused)!.props.card.id;
+      for (const key of ["u", "n", "a", "r", "t", "o", "b", "i", "c", "w", "p", "f", "s", "U", "A"]) {
+        dispatchEvent.mockClear();
+        expect(browser.key(key).preventDefault).toHaveBeenCalledOnce();
+        expect(lookup).toHaveBeenLastCalledWith(`task-card-${id}`);
+        expect(dispatchEvent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: "contextmenu", bcMenuShortcut: key.toLowerCase() }));
+      }
+      dispatchEvent.mockClear();
+      // Modifiers, repeats and composition run nothing; Shift+A and Shift+S are the toolbar's.
+      for (const flags of [{ repeat: true }, { isComposing: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true }]) browser.key("u", false, flags);
+      for (const key of ["A", "S"]) act(() => { browser.key(key, false, { shiftKey: true }); });
+      expect(dispatchEvent).not.toHaveBeenCalled();
+    } finally {
+      act(() => renderer?.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each(["selected", "virtual", "dom"])("opens the %s card menu with period, Shift+F10 and ContextMenu", (mode) => {
     try {
       const browser = renderFocusBoard();
@@ -4813,7 +4900,7 @@ describe("Tasks board, desktop", () => {
     expect(named(controls())).toEqual(["Agent", "Labels", "Project", "Workspace"]);
     expect(named(view("filter-bar-end"))).toContain("Sort");
 
-    // Restoring five labels also restores each chevron and rectangular padding: 5 * (40 + 27) = 335.
+    // All five labels measure 40pt, including Sort in the end group.
     const hidden = view("filter-bar-words");
     expect(hidden.props["aria-hidden"]).toBe(true);
     expect(StyleSheet.flatten(hidden.props.style)).toMatchObject({ position: "absolute", opacity: 0 });
@@ -4834,8 +4921,13 @@ describe("Tasks board, desktop", () => {
     lay(group(), { width: 675 });
     expect(words()).toEqual([]);
     expect(dividers()).toHaveLength(0);
-    // 300 + 335 + 3 * (1 + 8 + 10), plus the 12pt slack, fits at 704.
+    // At 704 the old estimate restored labels even though the expanded row needs 712.
     lay(group(), { width: 704 });
+    expect(words()).toEqual([]);
+    // Each 95pt labeled button replaces a 24pt icon. Include the dividers and 12pt slack.
+    lay(group(), { width: 723 });
+    expect(words()).toEqual([]);
+    lay(group(), { width: 724 });
     expect(words()).toEqual(expect.arrayContaining(["Project", "Labels"]));
     expect(dividers()).toHaveLength(3);
     expect(renderer!.root.findAll((node) => node.props.testID === "filter-bar-words")).toHaveLength(0);
@@ -5001,7 +5093,7 @@ describe("Tasks board, sorting", () => {
     expect(chip.findAll((node) => node.props.name === "Bot")).not.toHaveLength(0);
     act(() => chip.props.onPress());
     const menu = renderer!.root.find((node) => node.props.testID === "chip-group-menu");
-    const rows = menu.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem");
+    const rows = menu.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem"));
     expect(rows.map(textOf)).toEqual(["Claude", "Codex", "Clear filters"]);
     act(() => rows[0]!.props.onPress());
     expect(lastBoardParams("host-1").providers).toEqual(["codex"]);
@@ -5031,11 +5123,11 @@ describe("Tasks board, sorting", () => {
     act(() => pill.props.onPress());
     const menu = renderer!.root.find((node) => node.props.testID === "sort-menu");
     const item = (label: string, within: ReactTestInstance = menu) =>
-      within.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem" && textOf(node).startsWith(label))[0]!;
+      within.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem") && textOf(node).startsWith(label))[0]!;
     // A field row opens its submenu on a click; the submenu holds the two directions.
     act(() => item("Title").props.onPress());
     const submenu = menu.find((node) => node.props.testID === "menu-submenu");
-    expect(submenu.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem").map(textOf)).toEqual(["A→Z", "Z→A"]);
+    expect(submenu.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem")).map(textOf)).toEqual(["A→Z", "Z→A"]);
     act(() => item("Z→A", submenu).props.onPress());
     expect(renderer!.root.findAll((node) => node.props.testID === "sort-menu")).toHaveLength(0);
     // Z to A: "Port the status ring" before "Measure the sidebar ring".
@@ -5052,7 +5144,7 @@ describe("Tasks board, sorting", () => {
     act(() => pressable("More").props.onPress());
     const sheet = () => renderer!.root.find((node) => (node.type as unknown) === "Modal");
     const rows = (testID: string) =>
-      sheet().find((node) => node.props.testID === testID).findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem");
+      sheet().find((node) => node.props.testID === testID).findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem"));
     const fields = rows("sort-fields");
     expect(fields.map(textOf)).toEqual(["Default order", "Workspace", "Project", "BranchZ→A", "Folder", "Title", "Created", "Updated", "Context", "Duration"]);
     act(() => fields.find((row) => textOf(row) === "Updated")!.props.onPress());
@@ -5238,7 +5330,7 @@ describe("Tasks board, lane widths", () => {
     expect(lanesScroll().props).toMatchObject({ scrollEnabled: false, contentContainerStyle: { width: 1300 } });
     act(() => button().props.onPress());
     const menu = renderer!.root.find((node) => node.props.testID === "lane-width-menu");
-    const items = menu.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem");
+    const items = menu.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem"));
     expect(items.map(textOf)).toEqual(["Narrow", "Default", "Wide"]);
     expect(textOf(menu)).not.toContain("Lane width");
     await act(async () => items[2]!.props.onPress());
@@ -5261,7 +5353,7 @@ describe("Tasks board, lane widths", () => {
     act(() => button().props.onPress());
     const narrow = renderer!.root
       .find((node) => node.props.testID === "lane-width-menu")
-      .findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem")[0]!;
+      .findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem"))[0]!;
     failDeviceWrite();
     await act(async () => narrow.props.onPress());
     expect(textOf(button())).toBe("");
@@ -5654,6 +5746,27 @@ describe("Tasks board, a title the daemon starts with the first message", () => 
     }
   });
 
+  it("follows a new turn of an own task that ended and started again while the host filter left its host out", async () => {
+    const other = createFakePaseo({});
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: "online" }, { serverId: "studio", label: "Studio", status: "online" }],
+      getPaseoClient: () => other.paseo as never,
+    });
+    const live = await mountLive("running");
+    try {
+      await act(async () => { renderer!.update(screen(false, { sort: "updated-desc", host: "studio" })); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(cards().some((card) => card.props.card.id === "title-target")).toBe(false);
+      await live.push(agentIn("done", "title-target", "Fix the card title", 0));
+      expect(live.call).not.toHaveBeenCalled();
+      await live.push(agentIn("running", "title-target", "Fix the card title", 0));
+      expect(live.call).toHaveBeenLastCalledWith({ agentId: "title-target", action: "status" });
+    } finally {
+      live.restore();
+      setHostsApiForTests(null);
+    }
+  });
+
   it("does not treat a filtered-list removal and return as a new start", async () => {
     const live = await mountLive("running");
     try {
@@ -5763,23 +5876,23 @@ describe("Tasks board, toolbar tips", () => {
         "Filter by workspace",
         "Filter by Agent",
         "Filter by label",
-        "Hide subtasks (S)",
+        "Hide subtasks (⇧S)",
         "How far back Done and Archived reach",
-        "Show the archived lane (A)",
+        "Show the archived lane (⇧A)",
         "Order the cards in each lane",
         "Lanes · Default",
       ]),
     );
     const toggle = renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.testID === "archived-lane-toggle")[0]!;
     await act(async () => toggle.props.onPress());
-    expect(tips()).toContain("Hide the archived lane (A)");
-    expect(tips()).not.toContain("Show the archived lane (A)");
+    expect(tips()).toContain("Hide the archived lane (⇧A)");
+    expect(tips()).not.toContain("Show the archived lane (⇧A)");
     const subtasks = renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.testID === "subtasks-toggle")[0]!;
     expect(subtasks.find((node) => (node.type as unknown) === "Icon").props).toMatchObject({ name: "Network", color: "#1b1b1f" });
     act(() => subtasks.props.onPress());
     expect(hostsById("subtasks-toggle")[0]!.find((node) => (node.type as unknown) === "Icon").props).toMatchObject({ name: "ListTree", color: "#1b1b1f" });
-    expect(tips()).toContain("Show subtasks (S)");
-    expect(tips()).not.toContain("Hide subtasks (S)");
+    expect(tips()).toContain("Show subtasks (⇧S)");
+    expect(tips()).not.toContain("Hide subtasks (⇧S)");
     // An open menu covers its button's tip.
     const project = renderer!.root.find((node) => (node.type as unknown) === "Pressable" && node.props.dataSet?.bctip === "Filter by project");
     act(() => project.props.onPress());
@@ -6282,7 +6395,7 @@ describe("Tasks board, tablet filters", () => {
     act(() => view.props.onPress());
     expect(hostsById("tablet-view-menu")).toHaveLength(1);
     // The empty-groups switch belongs to the filter panel, not View.
-    const items = hostsById("tablet-view-menu")[0]!.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem").map(textOf);
+    const items = hostsById("tablet-view-menu")[0]!.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem")).map(textOf);
     expect(items.some((text) => text.startsWith(BOARD_STRINGS[language].emptyGroups.row))).toBe(false);
     act(() => hostsById("tablet-toolbar-backdrop")[0]!.props.onPress());
     expect(hostsById("tablet-view-menu")).toHaveLength(0);
@@ -6304,7 +6417,7 @@ describe("Tasks board, tablet filters", () => {
     // View owns layout and the board's visibility switches; empty groups stay with the filters.
     act(() => hostsById("tablet-view")[0]!.props.onPress());
     const strings = BOARD_STRINGS.en;
-    const items = hostsById("tablet-view-menu")[0]!.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem").map(textOf);
+    const items = hostsById("tablet-view-menu")[0]!.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem")).map(textOf);
     expect(items.some((text) => text.startsWith(strings.showSubtasks))).toBe(true);
     expect(items.some((text) => text.startsWith(strings.emptyGroups.row))).toBe(false);
     expect(items.some((text) => text.startsWith(strings.archivedLane.row))).toBe(true);
@@ -6361,7 +6474,7 @@ describe("Tasks board, tablet filters", () => {
       expect(fill(button())).toBe(open ? 3.5 : 1.5);
       act(() => hostsById("tablet-view")[0]!.props.onPress());
       const strings = renderer!.root.findByType(TabletToolbar).props.board.strings;
-      const items = hostsById("tablet-view-menu")[0]!.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem");
+      const items = hostsById("tablet-view-menu")[0]!.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem"));
       expect(items.some((item) => textOf(item).startsWith(open ? strings.sidebar.hide : strings.sidebar.show))).toBe(false);
       act(() => hostsById("tablet-toolbar-backdrop")[0]!.props.onPress());
       await act(async () => button().props.onPress());
@@ -6422,7 +6535,7 @@ describe("Tasks board, tablet filters", () => {
       expect(textOf(hostsById("filter-sheet-scroll")[0]!)).not.toContain("Pi");
       expect(hostsById("tablet-filter-popover")).toHaveLength(1);
       act(() => hostsById("tablet-view")[0]!.props.onPress());
-      const rows = () => hostsById("tablet-view-menu")[0]!.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem");
+      const rows = () => hostsById("tablet-view-menu")[0]!.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem"));
       expect(rows().slice(-3).map(textOf)).toEqual(["Show subtasks", "Collapse empty lanes", "Show the archived lane"]);
       expect(rows().map(textOf)).not.toContain("Show all");
       expect(menuOption("Show subtasks").props.accessibilityState.checked).toBe(true);
@@ -6605,7 +6718,7 @@ describe("Tasks board, tablet filters", () => {
       // Not among the filter bar's switches: at the foot of the menus whose groups it trims, and in the top row.
       expect(hostsById("filter-bar-end")[0]!.findAll((node) => node.props.testID === "empty-groups-toggle")).toHaveLength(0);
       act(() => renderer!.root.find((node) => (node.type as unknown) === "Pressable" && node.props.dataSet?.bctip === `Filter by ${menu}`).props.onPress());
-      const rowsOf = () => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem");
+      const rowsOf = () => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem"));
       const toggle = () => rowsOf().find((node) => textOf(node).startsWith("Show all"))!;
       const icon = () => toggle().findAll((node) => (node.type as unknown) === "Icon")[0]!.props.name;
       const groups = () => renderer!.root.findByProps({ testID: "sidebar-groups" });
@@ -6687,7 +6800,7 @@ describe("Tasks board, tablet filters", () => {
       expect(menuOption("Show empty groups").props.accessibilityState.checked).toBeUndefined();
       act(() => hostsById("desktop-toolbar-more")[0]!.props.onPress());
       act(() => renderer!.root.find((node) => (node.type as unknown) === "Pressable" && node.props.dataSet?.bctip === "Filter by project").props.onPress());
-      const row = renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem" && textOf(node).startsWith("Show all"));
+      const row = renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem") && textOf(node).startsWith("Show all"));
       expect(row[0]!.props.accessibilityState).toMatchObject({ checked: false });
     }
   });
@@ -6740,7 +6853,7 @@ describe("Tasks board, tablet filters", () => {
     expect(end).toEqual(["subtasks-toggle", "toolbar-filters", "tablet-view", "sidebar-switch"]);
     expect(hostsById("toolbar-archived")).toHaveLength(0);
     act(() => hostsById("tablet-view")[0]!.props.onPress());
-    const item = () => hostsById("tablet-view-menu")[0]!.find((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem" && textOf(node).startsWith("Show the archived lane"));
+    const item = () => hostsById("tablet-view-menu")[0]!.find((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem") && textOf(node).startsWith("Show the archived lane"));
     expect(hostsById("lane-archived")).toHaveLength(0);
     await act(async () => item().props.onPress());
     layOut(width);
@@ -6836,7 +6949,7 @@ describe("Tasks filter brand marks", () => {
     const agentPill = renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityState?.expanded === false && textOf(node) === "Agent")[0]!;
     act(() => agentPill.props.onPress());
     // The menu's rows; the cards draw their own marks elsewhere.
-    const rows = renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem");
+    const rows = renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem"));
     const marks = rows.flatMap((row) => row.findAllByType(BrandMark));
     expect(marks.map((mark) => [mark.props.provider, mark.props.size])).toEqual([
       ["claude", 16],
@@ -6870,7 +6983,8 @@ describe("Tasks board, project icons", () => {
       renderer = TestRenderer.create(screen(false));
     });
     layOut(1600);
-    expect(requestProjectIcon()).toHaveBeenCalledWith("prj_sample");
+    // Asked for the card it is drawn for, on that card's host (the board's own here).
+    expect(requestProjectIcon()).toHaveBeenCalledWith("prj_sample", { host: undefined });
     expect(cards()[0]!.props).toMatchObject({ language: "en", animated: true, hostId: "host-1" });
   });
 
@@ -6879,7 +6993,8 @@ describe("Tasks board, project icons", () => {
     act(() => {
       renderer = TestRenderer.create(screen(true));
     });
-    expect(requestProjectIcon()).toHaveBeenCalledWith("prj_sample");
+    // Asked for the card it is drawn for, on that card's host (the board's own here).
+    expect(requestProjectIcon()).toHaveBeenCalledWith("prj_sample", { host: undefined });
     expect(hostsById("project-icon-generated").length).toBeGreaterThan(0);
   });
 
@@ -8091,6 +8206,17 @@ describe("Tasks board, phone", () => {
     expect(openAgent).not.toHaveBeenCalled();
   });
 
+  it("puts the phone sheet card 8 under the header when no stepper stands above it", async () => {
+    await act(async () => { renderer = TestRenderer.create(screen(true)); });
+    const byLane = new Map<string, number>();
+    for (const card of cards()) byLane.set(card.props.card.lane, (byLane.get(card.props.card.lane) ?? 0) + 1);
+    const alone = cards().find((card) => byLane.get(card.props.card.lane) === 1);
+    expect(alone).toBeDefined();
+    await act(async () => alone!.props.onSelect(alone!.props.card));
+    expect(hostsById("sheet-stepper")).toHaveLength(0);
+    expect(StyleSheet.flatten(hostsById("sheet-card-frame")[0]!.props.style)).toMatchObject({ paddingHorizontal: 12, paddingTop: 8 });
+  });
+
   it.each(["ios", "android", "web"])("shows message and info tabs with a pinned action bar in the %s phone sheet", async (os) => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
     await act(async () => { renderer = TestRenderer.create(screen(true)); });
@@ -8105,13 +8231,17 @@ describe("Tasks board, phone", () => {
     const scroll = hostsById("detail-tab-short-scroll")[0]!;
     const bar = hostsById("detail-action-bar")[0]!;
     expect(StyleSheet.flatten(bar.props.style).paddingBottom).toBe(os === "android" ? 4 : 0);
-    expect(StyleSheet.flatten(scroll.props.style).marginRight).toBe(os === "web" ? 0 : -8);
-    expect(scroll.props.contentContainerStyle).toEqual(os === "web" ? undefined : { paddingRight: 8 });
-    // The cards reach 8 from the sheet's sides; the bar's buttons stand on the 16 content line.
+    // The platform indicator takes the card's whole 12 margin, clear of its edge.
+    expect(StyleSheet.flatten(scroll.props.style).marginRight).toBe(os === "web" ? 0 : -12);
+    expect(scroll.props.contentContainerStyle).toEqual(os === "web" ? undefined : { paddingRight: 12 });
+    // The cards reach 12 from the sheet's sides; the bar's buttons stand on the 16 content line.
+    // The stepper's row already leaves room above the card: 4 under it.
+    expect(hostsById("sheet-stepper")).toHaveLength(1);
+    expect(StyleSheet.flatten(hostsById("sheet-card-frame")[0]!.props.style)).toMatchObject({ paddingHorizontal: 12, paddingTop: 4 });
     expect(StyleSheet.flatten(bar.props.style).paddingHorizontal).toBe(16);
-    // The card pads its text 8, onto the same line: the header, the section rows and the tabs.
-    expect(StyleSheet.flatten(hostsById("detail-header")[0]!.props.style)).toMatchObject({ paddingLeft: 8 });
-    expect(StyleSheet.flatten(hostsById("detail-tabs")[0]!.props.style).paddingHorizontal).toBe(8);
+    // The card pads its text 12, 4 past that line: the header, the section rows and the tabs.
+    expect(StyleSheet.flatten(hostsById("detail-header")[0]!.props.style)).toMatchObject({ paddingLeft: 12 });
+    expect(StyleSheet.flatten(hostsById("detail-tabs")[0]!.props.style).paddingHorizontal).toBe(12);
     expect(scroll.findAll((node) => node === bar)).toHaveLength(0);
     expect(hostsById("detail-tab-messages")[0]!.props.accessibilityState.selected).toBe(true);
     expect(hostsById("detail-prompt")).toHaveLength(1);
@@ -9135,4 +9265,512 @@ it.each((["ios", "android"] as const).flatMap((os) => ["needle", "needle 中文"
   // the tallest rendered child, rather than the mock's default column sum.
   expect(Math.max(...hostChildren(summary).map((child) => frames.get(child)!.height))).toBe(36);
   expect(frames.get(chip)!.height).toBe(36);
+});
+
+describe("the host filter on the desktop bar", () => {
+  afterEach(() => setHostsApiForTests(null));
+  const hostsWith = (...ids: string[]) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    const other = createFakePaseo({});
+    setHostsApiForTests({
+      useHosts: () => ids.map((id) => ({ serverId: id, label: id === "host-1" ? "Local" : `Host ${id}`, status: "online" })),
+      getPaseoClient: () => other.paseo,
+    });
+  };
+  const hostButton = () => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.testID === "filter-bar-host");
+
+  it("hides with one configured host", () => {
+    hostsWith("host-1");
+    act(() => { renderer = TestRenderer.create(screen(false)); });
+    layOut(1600);
+    expect(hostButton()).toHaveLength(0);
+  });
+
+  it("stands before Agent with a second host, and picks hosts in its menu", () => {
+    hostsWith("host-1", "studio");
+    act(() => { renderer = TestRenderer.create(screen(false)); });
+    layOut(1600);
+    expect(hostButton()).toHaveLength(1);
+    const controls = hostsById("filter-bar-controls")[0]!;
+    const labels = controls.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "button").map((node) => textOf(node));
+    expect(labels.indexOf(BOARD_STRINGS.en.host)).toBe(labels.indexOf(BOARD_STRINGS.en.agent) - 1);
+    act(() => hostButton()[0]!.props.onPress());
+    // Each host as an agent: its count of cards on the board beside its name.
+    expect(textOf(menuOption("Local"))).toBe("Local6");
+    // The host menu has no Show all row: every configured host is always listed.
+    const rows = renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem"));
+    expect(rows.map((row) => textOf(row))).not.toContain(BOARD_STRINGS.en.emptyGroups.row);
+    // One pick of several, each on or off: the web reads its state off this role.
+    expect(menuOption("Host studio").props.accessibilityRole).toBe("menuitemcheckbox");
+    expect(menuOption("Host studio").props["aria-checked"]).toBe(false);
+    act(() => menuOption("Host studio").props.onPress());
+    expect(lastBoardParams("host-1").hosts).toEqual(["studio"]);
+    expect(menuOption("Host studio").props["aria-checked"]).toBe(true);
+    expect(textOf(hostButton()[0]!)).toContain(`${BOARD_STRINGS.en.host} · 1`);
+  });
+
+  it("unarchives the pressed host's copy, even when the board's own CLI is unavailable", async () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    const at = new Date(Date.now() - 60_000).toISOString();
+    const workspace = makeWorkspace({ id: "test-workspace" });
+    const record = makeAgent({ id: "same-id", workspaceId: workspace.id, title: "Archived task", status: "closed", archivedAt: at, updatedAt: at, lastUserMessageAt: at });
+    const own = createFakePaseo({ agents: [record], workspaces: [workspace] });
+    const other = createFakePaseo({ agents: [record], workspaces: [workspace] });
+    host.liveTasks = own.paseo;
+    host.settings = { ...DEFAULT_TASKS_SETTINGS, board: { ...DEFAULT_TASKS_SETTINGS.board, showArchived: true } };
+    const localRef = vi.spyOn(own.paseo.agents, "ref");
+    const localRpc = vi.fn(async () => undefined);
+    host.rpc = async (name, input) => {
+      if (name === "tasks.capabilities") return { stop: false, read: false };
+      if (name === "tasks.availability") {
+        return { entries: (input as { agentIds: string[] }).agentIds.map((agentId) => ({ agentId, availability: { issue: null, blocked: {} } })) };
+      }
+      if (name === "tasks.unarchive") return localRpc();
+    };
+    let online = true;
+    let finishReload!: () => void;
+    const reload = vi.fn(() => new Promise<{ agent: typeof record; project: null }>((resolve) => {
+      finishReload = () => resolve({ agent: { ...record, archivedAt: null }, project: null });
+    }));
+    const ref = other.paseo.agents.ref.bind(other.paseo.agents);
+    vi.spyOn(other.paseo.agents, "ref").mockImplementation((id) => ({ ...ref(id), reload }));
+    const readWorkspace = vi.fn<() => Promise<typeof workspace | null>>(async () => workspace);
+    other.paseo.workspaces.ref = vi.fn(() => ({ refresh: readWorkspace }) as unknown as ReturnType<typeof other.paseo.workspaces.ref>);
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: "online" }, { serverId: "studio", label: "Studio", status: online ? "online" : "offline" }],
+      getPaseoClient: () => other.paseo,
+    });
+    await act(async () => { renderer = TestRenderer.create(screen(false, { host: "studio" })); });
+    await act(async () => { await deviceTasksStore().update({ showArchived: true }); });
+    layOut(2400);
+    const settle = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(800); }); };
+    await settle();
+    const card = () => cards().find((node) => node.props.card.id === record.id)!;
+    expect(card().props.card.host.id).toBe("studio");
+    const press = card().props.onUnarchive;
+    expect(press).toEqual(expect.any(Function));
+    const via = card().props.card.host;
+    localRef.mockClear();
+    await act(async () => { press(record.id, via); press(record.id, via); });
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(card().props.unarchivePending).toBe(true);
+    expect(localRef).not.toHaveBeenCalled();
+    expect(localRpc).not.toHaveBeenCalled();
+    await act(async () => { finishReload(); });
+    expect(card().props.unarchivePending).toBe(false);
+
+    readWorkspace.mockResolvedValueOnce(null);
+    await act(async () => { press(record.id, via); });
+    expect(host.toast).toHaveBeenCalledWith(expect.stringContaining("Switch to the task's host"));
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    let finishWorkspace!: () => void;
+    readWorkspace.mockImplementationOnce(() => new Promise((resolve) => {
+      finishWorkspace = () => resolve(workspace);
+    }));
+    await act(async () => { press(record.id, via); });
+    expect(card().props.unarchivePending).toBe(true);
+    online = false;
+    await act(async () => { renderer!.update(screen(false, { host: "studio" })); });
+    await settle();
+    expect(card().props.onUnarchive).toBeUndefined();
+    await act(async () => { finishWorkspace(); press(record.id, via); });
+    expect(card().props.unarchivePending).toBe(false);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks remote Unarchive when the remote workspace is archived or archived mid-flight", async () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    const at = new Date(Date.now() - 60_000).toISOString();
+    const activeWs = makeWorkspace({ id: "active-ws" });
+    const archivedWsRecord = makeAgent({ id: "remote-scheduled", workspaceId: "archived-ws", title: "Scheduled task", status: "closed", archivedAt: at, updatedAt: at, lastUserMessageAt: at });
+    const midFlightRecord = makeAgent({ id: "remote-midflight", workspaceId: activeWs.id, title: "Active then archived", status: "closed", archivedAt: at, updatedAt: at, lastUserMessageAt: at });
+    const own = createFakePaseo({});
+    const other = createFakePaseo({ agents: [archivedWsRecord, midFlightRecord], workspaces: [activeWs], archivedWorkspaceIds: ["archived-ws"] });
+    host.liveTasks = own.paseo;
+    host.settings = { ...DEFAULT_TASKS_SETTINGS, board: { ...DEFAULT_TASKS_SETTINGS.board, showArchived: true } };
+    host.rpc = async (name, input) => {
+      if (name === "tasks.capabilities") return { stop: false, read: false };
+      if (name === "tasks.availability") {
+        return { entries: (input as { agentIds: string[] }).agentIds.map((agentId) => ({ agentId, availability: { issue: null, blocked: {} } })) };
+      }
+    };
+    const reload = vi.fn();
+    let finishRefresh!: () => void;
+    const origRef = other.paseo.agents.ref.bind(other.paseo.agents);
+    vi.spyOn(other.paseo.agents, "ref").mockImplementation((id) => {
+      const handle = origRef(id);
+      return {
+        ...handle,
+        refresh: id === midFlightRecord.id
+          ? () => new Promise<Awaited<ReturnType<typeof handle.refresh>>>((resolve) => {
+              finishRefresh = () => resolve({ agent: midFlightRecord, project: null });
+            })
+          : handle.refresh,
+        reload,
+      };
+    });
+    const readWorkspace = vi.fn(async (id: string) => (id === activeWs.id ? activeWs : makeWorkspace({ id })));
+    other.paseo.workspaces.ref = vi.fn((ws: string | { id: string }) => ({
+      refresh: () => readWorkspace(typeof ws === "string" ? ws : ws.id),
+    }) as unknown as ReturnType<typeof other.paseo.workspaces.ref>);
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: "online" }, { serverId: "studio", label: "Studio", status: "online" }],
+      getPaseoClient: () => other.paseo,
+    });
+    await act(async () => { renderer = TestRenderer.create(screen(false, { host: "studio" })); });
+    await act(async () => { await deviceTasksStore().update({ showArchived: true }); });
+    layOut(2400);
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    const archivedCard = cards().find((node) => node.props.card.id === archivedWsRecord.id)!;
+    expect(archivedCard.props.card.workspaceArchiveState).toBe("archived");
+    expect(archivedCard.props.onUnarchive).toEqual(expect.any(Function));
+    await act(async () => { archivedCard.props.onUnarchive!(archivedWsRecord.id, archivedCard.props.card.host); });
+    expect(readWorkspace).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+
+    // Mid-flight workspace archive: starts while workspace is active, then workspace is removed before agent.refresh() resolves.
+    const midCard = () => cards().find((node) => node.props.card.id === midFlightRecord.id)!;
+    expect(midCard().props.card.workspaceArchiveState).toBeUndefined();
+    await act(async () => { midCard().props.onUnarchive!(midFlightRecord.id, midCard().props.card.host); });
+    expect(readWorkspace).toHaveBeenCalledWith(activeWs.id);
+    expect(midCard().props.unarchivePending).toBe(true);
+    await act(async () => {
+      other.removeWorkspace(activeWs.id);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(midCard().props.card.workspaceArchiveState).toBe("archived");
+    await act(async () => { finishRefresh(); });
+    expect(reload).not.toHaveBeenCalled();
+    expect(midCard().props.unarchivePending).toBe(false);
+  });
+
+  it("blocks remote Unarchive without workspaceId and mounts BoardTips in compact web details sheet", async () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    const at = new Date(Date.now() - 60_000).toISOString();
+    const noWsRecord = makeAgent({ id: "remote-no-ws", workspaceId: null as unknown as string, title: "No workspace", status: "closed", archivedAt: at, updatedAt: at, lastUserMessageAt: at });
+    const archivedWsRecord = makeAgent({ id: "remote-ws-archived", workspaceId: "archived-ws", title: "Archived ws", status: "closed", archivedAt: at, updatedAt: at, lastUserMessageAt: at });
+    const own = createFakePaseo({});
+    const other = createFakePaseo({ agents: [noWsRecord, archivedWsRecord], workspaces: [], archivedWorkspaceIds: ["archived-ws"] });
+    host.liveTasks = own.paseo;
+    host.settings = { ...DEFAULT_TASKS_SETTINGS, board: { ...DEFAULT_TASKS_SETTINGS.board, showArchived: true } };
+    host.rpc = async (name, input) => {
+      if (name === "tasks.capabilities") return { stop: false, read: false };
+      if (name === "tasks.availability") {
+        return { entries: (input as { agentIds: string[] }).agentIds.map((agentId) => ({ agentId, availability: { issue: null, blocked: {} } })) };
+      }
+    };
+    const reload = vi.fn();
+    const origRef = other.paseo.agents.ref.bind(other.paseo.agents);
+    vi.spyOn(other.paseo.agents, "ref").mockImplementation((id) => ({ ...origRef(id), reload }));
+    const readWorkspace = vi.fn(async () => makeWorkspace({ id: "x" }));
+    other.paseo.workspaces.ref = vi.fn(() => ({ refresh: readWorkspace }) as unknown as ReturnType<typeof other.paseo.workspaces.ref>);
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: "online" }, { serverId: "studio", label: "Studio", status: "online" }],
+      getPaseoClient: () => other.paseo,
+    });
+    const listeners = new Map<string, (event: unknown) => void>();
+    await act(async () => {
+      renderer = TestRenderer.create(screen(true, { host: "studio" }), {
+        createNodeMock: (node) => {
+          const props = node.props as { style?: { flex?: number; minHeight?: number }; testID?: string };
+          if (node.type === "View" && props.style?.flex === 1 && props.style?.minHeight === 0 && props.testID === undefined) {
+            return {
+              clientLeft: 0, clientTop: 0, clientWidth: 400, clientHeight: 700,
+              contains: () => true, getBoundingClientRect: () => ({ left: 0, top: 0 }),
+              addEventListener: (type: string, handler: (event: unknown) => void) => listeners.set(type, handler),
+              removeEventListener: (type: string) => listeners.delete(type),
+            };
+          }
+          return null;
+        },
+      });
+    });
+    await act(async () => { await deviceTasksStore().update({ showArchived: true }); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    // Switch phone board to archived lane.
+    const archivedTab = renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === "phone-stat-archived");
+    await act(async () => { archivedTab.props.onPress(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    const noWsCard = cards().find((node) => node.props.card.id === noWsRecord.id)!;
+    expect(noWsCard.props.card.location.workspaceId).toBeNull();
+    expect(noWsCard.props.onUnarchive).toEqual(expect.any(Function));
+    await act(async () => { noWsCard.props.onUnarchive!(noWsRecord.id, noWsCard.props.card.host); });
+    expect(readWorkspace).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    // Open compact details sheet for the archived-workspace card and trigger BoardTips pointerover on detail-bar-unarchive.
+    const wsCard = cards().find((node) => node.props.card.id === archivedWsRecord.id)!;
+    await act(async () => { wsCard.props.onSelect?.(wsCard.props.card); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    const barButton = renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === "detail-bar-unarchive");
+    expect(barButton.props.disabled).toBe(true);
+    const tipText = barButton.props.dataSet?.bctip as string;
+    expect(tipText).toContain("Switch to this task's host");
+    expect(listeners.has("pointerover")).toBe(true);
+    const mark = {
+      isConnected: true, getAttribute: () => tipText,
+      getBoundingClientRect: () => ({ left: 20, top: 640, width: 120, height: 36 }),
+      closest: () => mark,
+    };
+    await act(async () => { listeners.get("pointerover")!({ pointerType: "mouse", target: mark }); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    const tipNode = renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === "board-tip");
+    expect(textOf(tipNode)).toBe(tipText);
+  });
+
+  it("counts a host left out of the pick from its own cards, and shows them at once when it is picked", async () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    const other = createFakePaseo({ agents: [makeAgent({ id: "remote-review", status: "idle", requiresAttention: true }), makeAgent({ id: "remote-running", status: "running" })] });
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: "online" }, { serverId: "studio", label: "Studio", status: "online" }],
+      getPaseoClient: () => other.paseo,
+    });
+    const settle = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(800); }); };
+    await act(async () => { renderer = TestRenderer.create(screen(false, { host: "host-1" })); });
+    layOut(1600);
+    await settle();
+    // Studio is left out: none of its cards is on the board, yet the menu counts them.
+    const remote = () => cards().filter((node) => String(node.props.card.id).startsWith("remote-"));
+    expect(remote()).toHaveLength(0);
+    act(() => hostButton()[0]!.props.onPress());
+    expect(textOf(menuOption("Studio"))).toBe("Studio2");
+    // Picked, its cards join from what was already read: no list is read again.
+    const lists = () => other.calls.filter((call) => call.method === "agents.list").length;
+    const before = lists();
+    await act(async () => { renderer!.update(screen(false, { host: "host-1,studio" })); });
+    expect(remote().map((node) => node.props.card.id).sort()).toEqual(["remote-review", "remote-running"]);
+    await settle();
+    expect(lists()).toBe(before);
+    // The own host left out counts its cards from its own store too.
+    await act(async () => { renderer!.update(screen(false, { host: "studio" })); });
+    await settle();
+    expect(textOf(menuOption("Local"))).toBe("Local6");
+  });
+
+  it("leaves the own host's history unread while the filter leaves that host out and a search runs", async () => {
+    hostsWith("host-1", "studio");
+    const old = new Date(Date.now() - 30 * 24 * 3_600_000).toISOString();
+    const own = createFakePaseo({ agents: Array.from({ length: 3 }, (_, index) => makeAgent({ id: `own-old-${index}`, status: "idle", requiresAttention: false, updatedAt: old })) });
+    host.liveTasks = own.paseo;
+    const lists = () => own.calls.filter((call) => call.method === "agents.list").length;
+    await act(async () => { renderer = TestRenderer.create(screen(false, { host: "studio" })); });
+    layOut(1600);
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    const before = lists();
+    await act(async () => { renderer!.update(screen(false, { host: "studio", q: "needle" })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    expect(lastBoardParams("host-1").query).toBe("needle");
+    expect(lists()).toBe(before);
+  });
+
+  it("leaves another host's history unread while the filter leaves that host out and a search runs", async () => {
+    const old = new Date(Date.now() - 30 * 24 * 3_600_000).toISOString();
+    const other = createFakePaseo({ agents: Array.from({ length: 3 }, (_, index) => makeAgent({ id: `remote-old-${index}`, status: "idle", requiresAttention: false, updatedAt: old })) });
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: "online" }, { serverId: "studio", label: "Studio", status: "online" }],
+      getPaseoClient: () => other.paseo,
+    });
+    const lists = () => other.calls.filter((call) => call.method === "agents.list").length;
+    await act(async () => { renderer = TestRenderer.create(screen(false, { host: "host-1" })); });
+    layOut(1600);
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    const before = lists();
+    await act(async () => { renderer!.update(screen(false, { host: "host-1", q: "needle" })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    expect(lastBoardParams("host-1").query).toBe("needle");
+    await act(async () => { renderer!.update(screen(false, { host: "host-1" })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    expect(lists()).toBe(before);
+  });
+
+  it("counts no card for a host left out whose task the board already shows under the same id", async () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    const own = createFakePaseo({ agents: [makeAgent({ id: "shared", status: "running" })] });
+    host.liveTasks = own.paseo;
+    const other = createFakePaseo({ agents: [makeAgent({ id: "shared", status: "running" }), makeAgent({ id: "remote-only", status: "running" })] });
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: "online" }, { serverId: "studio", label: "Studio", status: "online" }],
+      getPaseoClient: () => other.paseo,
+    });
+    await act(async () => { renderer = TestRenderer.create(screen(false, { host: "host-1" })); });
+    layOut(1600);
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    act(() => hostButton()[0]!.props.onPress());
+    expect(textOf(menuOption("Studio"))).toBe("Studio1");
+  });
+
+  it.each(["stop", "read"] as const)("still reports a %s the own host did not take after the filter leaves that host out", async (action) => {
+    hostsWith("host-1", "studio");
+    const handle = (data as unknown as { __handle: { lanes: Record<string, { cards: TaskCard[] }>; byId: Map<string, TaskCard>; refreshReads?: () => void; refreshUnreads?: () => void } }).__handle;
+    // A taken mark reads the marks again.
+    handle.refreshReads = vi.fn();
+    handle.refreshUnreads = vi.fn();
+    const id = action === "stop" ? "sample-child-1" : "sample-unread";
+    const saved = handle.byId.get(id)!;
+    const lane = handle.lanes[saved.lane]!;
+    const savedCards = lane.cards;
+    const target = action === "read" ? { ...saved, readable: true } : saved;
+    lane.cards = savedCards.map((card) => (card.id === id ? target : card));
+    handle.byId.set(id, target);
+    host.canStop = true;
+    host.rpc = (name, input) => {
+      if (name === "tasks.capabilities") return Promise.resolve({ stop: true, read: true });
+      if (name === "tasks.stop") return Promise.resolve({ results: (input as { agentIds: string[] }).agentIds.map((agentId) => ({ agentId, ok: true })) });
+      if (name === "tasks.availability") return Promise.resolve({ entries: ((input as { agentIds?: string[] }).agentIds ?? []).map((agentId) => ({ agentId, availability: { issue: null, blocked: {} } })) });
+      return Promise.resolve({ ok: true, error: null });
+    };
+    try {
+      await act(async () => { renderer = TestRenderer.create(screen(false)); });
+      layOut(1600);
+      await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+      const card = cards().find((node) => node.props.card.id === (action === "stop" ? "sample-running" : id))!;
+      await act(async () => {
+        if (action === "stop") {
+          // Web asks twice: the first press arms, the second sends.
+          card.props.onStop(target);
+          card.props.onStop(target);
+        } else card.props.onRead(card.props.card);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      host.toast.mockClear();
+      // The daemon took the request, the task still runs or waits; then only Studio is picked.
+      await act(async () => { renderer!.update(screen(false, { host: "studio" })); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(lastBoardParams("host-1").hosts).toEqual(["studio"]);
+      expect(cards().some((node) => node.props.card.id === id)).toBe(false);
+      expect(host.toast).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(host.toast).toHaveBeenCalledWith(action === "stop" ? "Stop was sent, but the task is still running" : "Could not mark as read: the task is still to review.");
+    } finally {
+      lane.cards = savedCards;
+      handle.byId.set(id, saved);
+      delete handle.refreshReads;
+      delete handle.refreshUnreads;
+    }
+  });
+
+  it("drops Stopped manually from an own task that ran again while the filter left its host out", async () => {
+    hostsWith("host-1", "studio");
+    let clock = Date.now() - 60_000;
+    const at = () => new Date((clock += 1_000)).toISOString();
+    const agent = (status: "running" | "idle") => makeAgent({ id: "own-x", title: "Own task", status, requiresAttention: false, updatedAt: at(), lastUserMessageAt: new Date(clock - 500).toISOString() });
+    const own = createFakePaseo({ agents: [agent("running")] });
+    host.liveTasks = own.paseo;
+    host.canStop = true;
+    host.rpc = (name, input) => {
+      if (name === "tasks.capabilities") return Promise.resolve({ stop: true, read: true });
+      if (name === "tasks.stop") return Promise.resolve({ results: (input as { agentIds: string[] }).agentIds.map((agentId) => ({ agentId, ok: true })) });
+      if (name === "tasks.availability") return Promise.resolve({ entries: ((input as { agentIds?: string[] }).agentIds ?? []).map((agentId) => ({ agentId, availability: { issue: null, blocked: {} } })) });
+      return Promise.resolve({ ok: true, error: null });
+    };
+    const settle = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(50); }); };
+    const card = () => cards().find((node) => node.props.card.id === "own-x");
+    await act(async () => { renderer = TestRenderer.create(screen(false)); });
+    layOut(1600);
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    await act(async () => {
+      card()!.props.onStop(card()!.props.card);
+      card()!.props.onStop(card()!.props.card);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => own.upsertAgent(agent("idle")));
+    await settle();
+    expect(card()!.props.card.stoppedManually).toBe(true);
+    // Only Studio: the own task runs again, and ends on its own.
+    await act(async () => { renderer!.update(screen(false, { host: "studio" })); });
+    await settle();
+    expect(card()).toBeUndefined();
+    await act(async () => own.upsertAgent(agent("running")));
+    await settle();
+    await act(async () => own.upsertAgent(agent("idle")));
+    await settle();
+    await act(async () => { renderer!.update(screen(false, { host: "host-1,studio" })); });
+    await settle();
+    expect(card()!.props.card.lane).toBe("done");
+    expect(card()!.props.card.stoppedManually).not.toBe(true);
+  });
+
+  it("waits for a picked host still reading before it says the board is empty", async () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    const fast = createFakePaseo({});
+    const slow = createFakePaseo({});
+    const release = slow.holdReady();
+    const clients: Record<string, unknown> = { studio: fast.paseo, mini: slow.paseo };
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: "online" }, { serverId: "studio", label: "Studio", status: "online" }, { serverId: "mini", label: "Mini", status: "online" }],
+      getPaseoClient: (id: string) => clients[id] as never,
+    });
+    const empty = () => renderer!.root.findAll((node) => typeof node.type === "string" && textOf(node) === BOARD_STRINGS.en.boardEmpty).length;
+    await act(async () => { renderer = TestRenderer.create(screen(false, { host: "studio,mini" })); });
+    layOut(1600);
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    expect(empty()).toBe(0);
+    await act(async () => { release(); await vi.advanceTimersByTimeAsync(800); });
+    expect(empty()).toBeGreaterThan(0);
+  });
+
+  it("waits for every host before it says the board is empty, its own included", async () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    host.liveTasks = createFakePaseo({}).paseo;
+    const slow = createFakePaseo({});
+    const release = slow.holdReady();
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: "online" }, { serverId: "studio", label: "Studio", status: "online" }],
+      getPaseoClient: () => slow.paseo as never,
+    });
+    const empty = () => renderer!.root.findAll((node) => typeof node.type === "string" && textOf(node) === BOARD_STRINGS.en.boardEmpty).length;
+    await act(async () => { renderer = TestRenderer.create(screen(false)); });
+    layOut(1600);
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    expect(empty()).toBe(0);
+    await act(async () => { release(); await vi.advanceTimersByTimeAsync(800); });
+    expect(empty()).toBeGreaterThan(0);
+  });
+
+  it("searches the own host alone as Paseo says it is connected", async () => {
+    const history = await import("../../client/tasks/board/search-history");
+    const search = vi.spyOn(history, "useSearchHistory");
+    let ownStatus = "online";
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    const other = createFakePaseo({});
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: ownStatus }, { serverId: "studio", label: "Host studio", status: "online" }],
+      getPaseoClient: () => other.paseo as never,
+    });
+    try {
+      await act(async () => { renderer = TestRenderer.create(screen(false, { host: "host-1", q: "needle" })); });
+      expect(search.mock.calls.at(-1)![4]).toBe(true);
+      ownStatus = "offline";
+      await act(async () => { renderer!.update(screen(false, { host: "host-1", q: "needle" })); });
+      expect(search.mock.calls.at(-1)![4]).toBe(false);
+    } finally {
+      search.mockRestore();
+    }
+  });
+
+  it("marks each picked filter in a folded chip's menu as a checkable item", () => {
+    hostsWith("host-1", "studio");
+    act(() => { renderer = TestRenderer.create(screen(false, { host: "host-1,studio" })); });
+    layOut(1600);
+    const folded = renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && typeof node.props.accessibilityLabel === "string" && node.props.accessibilityLabel.includes(BOARD_STRINGS.en.selectedUnits.host(2)));
+    expect(folded.length).toBeGreaterThan(0);
+    act(() => folded[0]!.props.onPress());
+    const row = menuOption("Host studio");
+    expect(row.props.accessibilityRole).toBe("menuitemcheckbox");
+    expect(row.props["aria-checked"]).toBe(true);
+    expect(menuOption(BOARD_STRINGS.en.clearFilters).props.accessibilityRole).toBe("menuitem");
+  });
+
+  it("closes its open menu, and the backdrop over the board, when the last other host goes", () => {
+    hostsWith("host-1", "studio");
+    act(() => { renderer = TestRenderer.create(screen(false)); });
+    layOut(1600);
+    const backdrops = () => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityLabel === BOARD_STRINGS.en.closeMenu);
+    act(() => hostButton()[0]!.props.onPress());
+    expect(backdrops()).toHaveLength(1);
+    hostsWith("host-1");
+    act(() => renderer!.update(screen(false)));
+    expect(hostButton()).toHaveLength(0);
+    expect(backdrops()).toHaveLength(0);
+  });
 });

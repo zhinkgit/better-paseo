@@ -43,7 +43,7 @@ import { hostStacksRows, noteRowGap } from "./host-row-gap";
  * oldest-first on web, and restarts as cells scroll back into the window, so
  * the order comes from where each item is drawn.
  */
-export type TimelineEntryKind = "prompt" | "thought" | "reply" | "notice" | "tool";
+export type TimelineEntryKind = "prompt" | "thought" | "reply" | "notice" | "tool" | "replyBoundary";
 
 /**
  * Order within one millisecond. A prompt opens its turn; a notice has no fixed
@@ -53,6 +53,7 @@ const KIND_ORDER: Record<TimelineEntryKind, number> = {
   prompt: 0,
   thought: 1,
   reply: 2,
+  replyBoundary: 2,
   notice: 2,
   tool: 3,
 };
@@ -67,6 +68,7 @@ interface Entry {
   order: number;
   row: boolean;
   sequence: number;
+  replyBoundary?: boolean;
   /**
    * The item's identity, given once it is complete; a call gives it only if
    * it was complete as its row mounted, since its stamp is its arrival.
@@ -97,6 +99,10 @@ interface Entry {
   copiesBelow?: { count: number; height: number };
   /** Subscribers to this tool row's group (`useTimelineToolGroup`). */
   groupListeners?: Set<() => void>;
+  /** A checklist (`useChecklistBelow`): a row that is not a call. */
+  checklist?: boolean;
+  /** What sits under a checklist, kept by `toolSlots` like a run's. */
+  checklistBelow?: { rowBelow: boolean; boundaryBelow: boolean };
 }
 
 /**
@@ -111,6 +117,7 @@ interface ToolRun {
   anythingBelow: boolean;
   /** Whether the first item below the run's last member is a row (`nextEntryIsRow`). */
   rowBelow: boolean;
+  boundaryBelow: boolean;
 }
 
 interface ToolSlot {
@@ -536,13 +543,17 @@ export function viewCentre(view: unknown): number | null {
  * is drawn until the next regroup hides it, and its row may already take
  * back the gap of an earlier copy, so the pair can touch on a spacing host.
  * Read as a stacking host, every row in the app lost its take-back. A row
- * taking back its copies' gaps is skipped for the same reason.
+ * taking back its copies' gaps, or its merged members' gaps, is skipped for
+ * the same reason: it takes back gaps it counts, not gaps it measured.
  */
 export function probeRowGap(agentId: string): void {
   if (hostStacksRows() !== null) return;
+  const timeline = timelines.get(agentId);
+  if (!timeline) return;
   const placed: { entry: Entry; box: ViewBox }[] = [];
-  for (const entry of timelines.get(agentId)?.entries ?? []) {
-    if (!entry.row) continue;
+  for (const entry of timeline.entries) {
+    // A checklist takes back the gaps of its update's empty items, which it counts.
+    if (!entry.row || entry.checklist) continue;
     const box = entry.measure?.() ?? null;
     if (box !== null && box.height > 0) placed.push({ entry, box });
   }
@@ -554,9 +565,16 @@ export function probeRowGap(agentId: string): void {
     if (Math.abs(above.box.left - below.box.left) > 1 || Math.abs(above.box.width - below.box.width) > 1) continue;
     const call = above.entry.tool?.callId;
     if (above.entry.copiesBelow || (call !== undefined && call === below.entry.tool?.callId)) continue;
+    if (mergesMembers(timeline, above.entry)) continue;
     noteRowGap(below.box.top - (above.box.top + above.box.height));
     if (hostStacksRows() !== null) return;
   }
+}
+
+/** Whether `entry` draws a merged row, whose other members draw nothing. */
+function mergesMembers(timeline: AgentTimeline, entry: Entry): boolean {
+  const slot = toolSlots(timeline).get(entry);
+  return slot !== undefined && slot.index === 0 && slot.run.members.length > 1;
 }
 
 function queueRowGapProbe(agentId: string): void {
@@ -581,6 +599,53 @@ function rowsBelow(ordered: readonly Entry[]): boolean[] {
     rows[index] = nextIsRow;
   }
   return rows;
+}
+
+/** Whether two boxes share more than a point of their horizontal extent. */
+function sharesColumn(a: ViewBox, b: ViewBox): boolean {
+  return Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left) > 1;
+}
+
+/**
+ * Tools and checklists immediately above a Codex rule keep the host gap. A completed
+ * call may carry a later timestamp than the reply already drawn below it,
+ * so where both are drawn decides: the item under a row is the first one
+ * further down that shares part of its width. It need not share the row's
+ * edges: with turns collapsed, an expanded turn indents its rows, and the
+ * reply that closes the turn sits in the wider column outside them. Items
+ * in another pane share none of it.
+ */
+function toolsBeforeBoundaries(ordered: readonly Entry[]): Set<Entry> {
+  const tools = new Set<Entry>();
+  if (!ordered.some((entry) => entry.replyBoundary)) return tools;
+  const placed = [];
+  for (let index = 0; index < ordered.length; index++) {
+    const entry = ordered[index]!;
+    if ((entry.tool || entry.checklist) && ordered[index + 1]?.replyBoundary) tools.add(entry);
+    const box = entry.measure?.();
+    if (box && box.height > 0) placed.push({ entry, box });
+  }
+  placed.sort((a, b) => a.box.top - b.box.top);
+  // Rows still waiting for the item under them: one per pane at most, so a short list.
+  // `size` tracks the live part instead of the array's length: shrinking the
+  // length frees the backing store, and this runs on every regroup.
+  const waiting: { entry: Entry; box: ViewBox }[] = [];
+  let size = 0;
+  for (const row of placed) {
+    const { entry, box } = row;
+    if (size > 0) {
+      let kept = 0;
+      for (let index = 0; index < size; index++) {
+        const above = waiting[index]!;
+        if (above.box.top >= box.top || !sharesColumn(above.box, box)) waiting[kept++] = above;
+        else if (entry.replyBoundary) tools.add(above.entry);
+        else tools.delete(above.entry);
+      }
+      size = kept;
+    }
+    if (entry.tool || entry.checklist) waiting[size++] = row;
+  }
+  return tools;
 }
 
 interface TieCounts {
@@ -644,6 +709,10 @@ function toolSlots(timeline: AgentTimeline): Map<Entry, ToolSlot> {
   const groups = groupAdjacentTools(unique);
   const slots = new Map<Entry, ToolSlot>();
   const rowBelow = rowsBelow(ordered);
+  const beforeBoundary = toolsBeforeBoundaries(ordered);
+  ordered.forEach((entry, index) => {
+    if (entry.checklist) entry.checklistBelow = { rowBelow: rowBelow[index]!, boundaryBelow: beforeBoundary.has(entry) };
+  });
   // Every earlier timestamp has something below it. Count possible ties only at the newest one.
   const newestAt = ordered[ordered.length - 1]?.at;
   const callTies: TieCounts = { total: 0, byKey: new Map(), lastWithoutKey: -1 };
@@ -692,6 +761,7 @@ function toolSlots(timeline: AgentTimeline): Map<Entry, ToolSlot> {
       }
     }
     run.rowBelow = rowBelow[last]!;
+    run.boundaryBelow = run.members.some((entry) => beforeBoundary.has(entry));
     const head = run.members[0]!;
     const previous = timeline.slots.get(head)?.run.calls;
     if (previous && previous.length === run.calls.length && run.calls.every((call, index) => call === previous[index])) {
@@ -704,7 +774,7 @@ function toolSlots(timeline: AgentTimeline): Map<Entry, ToolSlot> {
     if (calls === undefined) continue;
     if (calls !== null) {
       close();
-      run = { calls, members: [], viewers: [], anythingBelow: false, rowBelow: false };
+      run = { calls, members: [], viewers: [], anythingBelow: false, rowBelow: false, boundaryBelow: false };
     }
     slots.set(entry, { run: run!, index: run!.members.length });
     run!.members.push(entry);
@@ -744,7 +814,7 @@ export function registerTimelineEntry(
   measure?: () => ViewBox | null,
   callId?: string,
 ): () => void {
-  const entry: Entry = { at, order: KIND_ORDER[kind], row: isRow(kind), sequence: sequence++, settledKey, callId, measure };
+  const entry: Entry = { at, order: KIND_ORDER[kind], row: isRow(kind), sequence: sequence++, replyBoundary: kind === "replyBoundary", settledKey, callId, measure };
   return addEntry(agentId, entry);
 }
 
@@ -866,6 +936,7 @@ export function useTimelineToolGroup(
   stamp: number = at,
 ): {
   group: readonly ToolCallView[] | null;
+  boundaryBelow: boolean;
   anythingBelow: boolean;
   rowBelow: boolean;
   /** Hidden copies of the call right under this row, and the row's height then (`countCopiesBelow`). */
@@ -926,7 +997,10 @@ export function useTimelineToolGroup(
   // Not mounted yet (the first render): below is whatever sorts after this slot.
   const getBelow = useCallback(() => {
     const slot = slotOf();
-    if (slot) return slot.index === 0 && slot.run.anythingBelow;
+    if (slot) {
+      if (slot.index !== 0 || !slot.run.anythingBelow) return false;
+      return slot.run.boundaryBelow ? "boundary" : true;
+    }
     return !superseded() && hasEntryAfter(agentId, at, "tool", entry.settledKey, entry.callId);
   }, [slotOf, superseded, agentId, at, entry]);
   const getRowBelow = useCallback(() => {
@@ -935,7 +1009,7 @@ export function useTimelineToolGroup(
     return !superseded() && nextEntryIsRow(agentId, at, "tool");
   }, [slotOf, superseded, agentId, at]);
   const group = useSyncExternalStore(subscribe, getGroup, getGroup);
-  const anythingBelow = useSyncExternalStore(subscribe, getBelow, getBelow);
+  const below = useSyncExternalStore(subscribe, getBelow, getBelow);
   const rowSnapshot = followRowBelow ? getRowBelow : notFollowed;
   const rowBelow = useSyncExternalStore(subscribe, rowSnapshot, rowSnapshot);
   const getCopies = useCallback(() => {
@@ -947,7 +1021,50 @@ export function useTimelineToolGroup(
   const getCopiesHeight = useCallback(() => entry.copiesBelow?.height ?? 0, [entry]);
   const copiesBelow = useSyncExternalStore(subscribe, getCopies, getCopies);
   const copiesBelowHeight = useSyncExternalStore(subscribe, getCopiesHeight, getCopiesHeight);
-  return { group, anythingBelow, rowBelow, copiesBelow, copiesBelowHeight };
+  return { group, anythingBelow: Boolean(below), boundaryBelow: below === "boundary", rowBelow, copiesBelow, copiesBelowHeight };
+}
+
+/**
+ * A checklist's place among the agent's rows, for as long as it is mounted:
+ * whether anything of the agent's sits below it, whether the first thing
+ * there is a row, and whether it is a Codex rule, which wants the host's gap
+ * kept above it as it does under a call. `view` is the checklist's root,
+ * which finds the reply under it when the reply's stamp sorts first.
+ */
+export function useChecklistBelow(
+  agentId: string,
+  at: number,
+  view: RefObject<unknown>,
+  followRowBelow = true,
+): { anythingBelow: boolean; rowBelow: boolean; boundaryBelow: boolean } {
+  const entry = useMemo<Entry>(() => ({
+    at,
+    order: KIND_ORDER.tool,
+    row: true,
+    sequence: sequence++,
+    checklist: true,
+    measure: () => viewBox(view.current),
+  }), [agentId, at, view]);
+  useLayoutEffect(() => addEntry(agentId, entry), [agentId, entry]);
+  const subscribeEntry = useCallback((listener: () => void) => {
+    (entry.groupListeners ??= new Set()).add(listener);
+    return () => {
+      entry.groupListeners?.delete(listener);
+    };
+  }, [entry]);
+  const place = useCallback(() => {
+    const timeline = timelines.get(agentId);
+    if (!timeline?.entries.has(entry)) return undefined;
+    toolSlots(timeline);
+    return entry.checklistBelow;
+  }, [agentId, entry]);
+  const getRowBelow = useCallback(() => place()?.rowBelow ?? nextEntryIsRow(agentId, at, "tool"), [place, agentId, at]);
+  const getBoundaryBelow = useCallback(() => place()?.boundaryBelow ?? false, [place]);
+  const rowSnapshot = followRowBelow ? getRowBelow : notFollowed;
+  const rowBelow = useSyncExternalStore(subscribeEntry, rowSnapshot, rowSnapshot);
+  const boundaryBelow = useSyncExternalStore(subscribeEntry, getBoundaryBelow, getBoundaryBelow);
+  const anythingBelow = useHasEntryAfter(agentId, at, "tool");
+  return { anythingBelow, rowBelow, boundaryBelow };
 }
 
 interface Position {

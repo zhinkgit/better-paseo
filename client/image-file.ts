@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { PathContext } from "./ui/path-context";
 import { useRpc } from "@getpaseo/plugin/client";
 import type { output as ZodOutput } from "zod";
 import { imageRpc } from "../shared/image-rpc";
@@ -92,6 +93,22 @@ function dropImageRead(key: string, entry: ImageRead): void {
   notifyImage(key);
 }
 
+/**
+ * The file a card shows for this cwd/path, for an action outside the card
+ * (Quote): the card's own read or the kept copy, else a fresh read.
+ */
+export async function readShownImage(
+  load: (input: { cwd: string; path: string }) => Promise<ImageRpcResult>,
+  cwd: string | null,
+  path: string,
+): Promise<ImageFile> {
+  const key = imageKey(cwd ?? "", path);
+  const shown = imageReads.get(key)?.file ?? keptImages.get(key)?.file;
+  if (shown?.dataUri) return shown;
+  const result = await load({ cwd: cwd ?? "", path });
+  return { dataUri: result.dataUri, width: result.width, height: result.height, bytes: result.bytes, error: result.error };
+}
+
 /** What the daemon side could tell the client about one image file. */
 export interface ImageFile {
   dataUri: string | null;
@@ -152,8 +169,10 @@ function endsInImageExtension(path: string): boolean {
  * the reason rather than throwing, so a missing file shows its message in the
  * card instead of taking the timeline down.
  */
-export function useImageFile(path: string | undefined, cwd: string | null): ImageFile | null {
+export function useImageFile(given: string | undefined, cwd: string | null): ImageFile | null {
   const rpcLoad = useRpc(imageRpc);
+  // Another machine's path (another host's task): this plugin's server would read the same path on its own.
+  const path = useContext(PathContext).foreign ? undefined : given;
   const load = useCallback(
     (input: Parameters<typeof rpcLoad>[0]) => {
       const key = imageKey(input.cwd, input.path);

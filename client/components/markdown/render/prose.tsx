@@ -12,17 +12,19 @@ import type { RenderContext } from "./context";
 import { MARKER_GAP, MOBILE_BULLET_GAP } from "./styles";
 import { BlockSelectionContext } from "./block-selection";
 import { renderInline } from "./inline";
-import { escapeProse, hasCodexInline, nativeBlockSource, nativeProseSource, type NativeProseSource } from "./native-prose-source";
+import { escapeProse, hasCodexInline, nativeBlockSource, nativeProseSource, PROSE_CODE_PATH_PREFIX, type NativeProseSource } from "./native-prose-source";
+import { hasMentionInline } from "../mention";
 import { resolveLocalLink } from "./local-path";
 import { useFilePreview } from "../../../details/file-preview";
 import { linkFaviconSize } from "./inline";
 import { faviconFailed, faviconLoaded, faviconSource, prefetchFavicon, siteFaviconUrl, useFaviconSites } from "../../favicon-cache";
 import { webLinkSites, type FaviconPolicy } from "./native-prose-source";
 
-// Paseo 0.12 registers this Fabric component and its view config before rendering plugins.
-// Use the host's native view without bundling a second Markdown runtime or native library.
-const NativeProse = "EnrichedMarkdownText" as unknown as ElementType;
-const NativeListProse = "EnrichedMarkdown" as unknown as ElementType;
+// Paseo 0.20 enables Metro inlineRequires and always renders Markdown with `flavor="github"`,
+// so only `EnrichedMarkdown` is guaranteed to register its Fabric view config on startup;
+// `EnrichedMarkdownText` is never evaluated unless CommonMark renders, throwing an invariant
+// violation when mounted by string name. Use `EnrichedMarkdown` for all iOS native prose.
+const NativeProse = "EnrichedMarkdown" as unknown as ElementType;
 const FLAGS = { latexMath: false, hardSoftBreaks: true, preserveBlankLines: true };
 const GROUP_FLAGS = { ...FLAGS, preserveBlankLines: false };
 
@@ -39,7 +41,7 @@ interface Props extends TextProps {
 /** A paragraph, heading or list body; code fences and tables keep their existing renderers. */
 export function MarkdownProse({ context, tokens, text, prefix, bold, style, ...rest }: Props) {
   const selection = useContext(BlockSelectionContext);
-  if (Platform.OS !== "ios" || context.plainProse || (tokens && hasCodexInline(tokens))) {
+  if (Platform.OS !== "ios" || context.plainProse || (tokens && (hasCodexInline(tokens) || hasMentionInline(tokens)))) {
     const body = text === undefined ? renderInline(tokens, context, "p", bold) : context.renderText ? context.renderText(text) : text;
     // A selected block (iOS while streaming, Android) gives up native selection
     // as the native prose does, so a double tap leaves one highlight, not two.
@@ -74,6 +76,8 @@ function nativeStyle(style: TextProps["style"], context: RenderContext, gap = 0,
     em: { fontStyle: "italic" },
     strikethrough: { color: color(styles.strike.color) },
     link: { color: color(styles.link.color), underline: false, backgroundColor: processColor("transparent") },
+    linkVariants: [{ pattern: `^${PROSE_CODE_PATH_PREFIX}`, color: color(tokens.codePath),
+      underline: false, backgroundColor: processColor("transparent") }],
     inlineImage: { size: linkFaviconSize(metrics.bodySize) },
     code: { fontFamily: styles.codeSpan.fontFamily, fontSize: styles.codeSpan.fontSize,
       color: color(styles.codeSpan.color), backgroundColor: processColor("transparent"), borderColor: processColor("transparent") },
@@ -108,8 +112,6 @@ function IOSProse({ context, tokens, text, prefix, style, blockTokens, gap, ...r
   const markdown = prefix ? escapeProse(prefix) + source.markdown : source.markdown;
   const unordered = blockTokens?.some((token) => token.type === "list" && !(token as Tokens.List).ordered) ?? false;
   const markdownStyle = useMemo(() => nativeStyle(style, context, gap, unordered), [style, context, gap, unordered]);
-  // The host uses the GFM container for lists; its native block layout owns wrapping.
-  const Component = blockTokens?.some((token) => token.type === "list") ? NativeListProse : NativeProse;
   const props = { ...rest, markdown, markdownStyle, style: [style, { backgroundColor: "transparent" }],
     // Fabric processes this ColorValue before UIKit applies it as tintColor.
     selectionColor: context.tokens.textSelectionTint,
@@ -119,8 +121,8 @@ function IOSProse({ context, tokens, text, prefix, style, blockTokens, gap, ...r
     selectionMenuConfig: { copyAsMarkdown: false, copyImageUrl: false, copyLabel: "Copy" } };
   // Ordinary prose carries no clipboard controllers, effects, or path-context subscriptions.
   return source.links.some((link) => link.kind !== "url")
-    ? <IOSProseWithPaths component={Component} nativeProps={props} source={source} context={context} />
-    : <Component {...props} onLinkPress={({ nativeEvent }: LinkEvent) => {
+    ? <IOSProseWithPaths component={NativeProse} nativeProps={props} source={source} context={context} />
+    : <NativeProse {...props} onLinkPress={({ nativeEvent }: LinkEvent) => {
       selection?.cancel();
       const link = source.links[linkIndex(nativeEvent.url)];
       if (link?.kind === "url") openLink(link.target);
@@ -129,7 +131,8 @@ function IOSProse({ context, tokens, text, prefix, style, blockTokens, gap, ...r
 
 interface LinkEvent { nativeEvent: { url: string } }
 function linkIndex(url: string): number {
-  return /^bc-prose:\/\/\d+$/.test(url) ? Number(url.slice("bc-prose://".length)) : -1;
+  const match = /^bc-prose:\/\/(?:path\/)?(\d+)$/.exec(url);
+  return match ? Number(match[1]) : -1;
 }
 
 function IOSProseWithPaths({ component: Component, nativeProps, source, context }: {
@@ -147,10 +150,14 @@ function IOSProseWithPaths({ component: Component, nativeProps, source, context 
     if (link.kind === "url") { openLink(link.target); return; }
     const absolutePath = link.kind === "file" ? resolveLocalLink(link.target, paths.cwd) : formatPath(link.target, paths).absolutePath;
     // A text file, linked or in code, opens in the details panel.
-    if (preview?.(absolutePath)) return;
+    const copyLabel = () => void copy(link.copyLabel ?? link.target, { feedback: "toast" });
+    if (preview?.(absolutePath, copyLabel)) return;
+    // Another machine's path: the path is what a press copies, as where nothing opens it.
+    if (paths.foreign) return void copy(absolutePath, { feedback: "toast", label: "Copy path" });
     const reveal = context.onRevealPath ?? paths.reveal;
-    if ((capabilities.touch && !capabilities.hover) || !reveal) {
+    if (capabilities.touch && !capabilities.hover) return copyLabel();
+    if (!reveal) {
       void copy(absolutePath, { feedback: "toast", label: "Copy path" });
-    } else reveal(absolutePath);
+    } else reveal(absolutePath, copyLabel);
   }} />;
 }
